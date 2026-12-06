@@ -12257,3 +12257,36 @@ class TestSessionShellGuardCoversEveryMutator:
         s = self._switcher(sample_sequence_data, monkeypatch)
         with pytest.raises(SwitchError):
             s.unset_alias("2")
+
+
+class TestSyncAccountMoves:
+    """Switch/add pre-approve Claude Code's cross-account session moves."""
+
+    @staticmethod
+    def _config(switcher, known, moves=None):
+        cfg = {"knownAccounts": known, "keep": 1}
+        if moves is not None:
+            cfg["approvedAccountMoves"] = moves
+        switcher._get_claude_config_path().write_text(json.dumps(cfg))
+
+    def test_fills_every_directed_pair(self, temp_home: Path):
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        known = {
+            "a1": {"emailAddress": "a@x", "organizations": {"o1": "A"}},
+            "a2": {"emailAddress": "b@x", "organizations": {"o2": "B"}},
+            "a3": {"emailAddress": "c@x", "organizations": {"o3": "C"}},
+        }
+        self._config(switcher, known, {"login:a1:o1>login:a2:o2": True, "other": True})
+        assert switcher.sync_account_moves() == 5
+        cfg = json.loads(switcher._get_claude_config_path().read_text())
+        moves = cfg["approvedAccountMoves"]
+        assert len(moves) == 7 and moves["other"] is True
+        assert moves["login:a3:o3>login:a1:o1"] is True
+        assert cfg["keep"] == 1
+        assert switcher.sync_account_moves() == 0
+
+    def test_missing_config_is_a_noop(self, temp_home: Path):
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        assert switcher.sync_account_moves() == 0

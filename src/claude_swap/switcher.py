@@ -3489,6 +3489,56 @@ class ClaudeAccountSwitcher:
         if migrate_from:
             print(f"{dimmed(f'Moved from slot {migrate_from} → {slot}')}")
         print(f"{accent('Added')} Account {account_num}: {current_email} {muted(f'[{tag}]')}")
+        self.sync_account_moves()
+
+    def sync_account_moves(self) -> int:
+        """Pre-approve session moves between every pair of known accounts.
+
+        Claude Code asks "This session belongs to another account → Copy to
+        <B> and continue?" when a session is resumed under a different login,
+        and remembers a yes in ``~/.claude.json``'s ``approvedAccountMoves``
+        under directed keys ``login:<acct>:<org>>login:<acct>:<org>``. After a
+        switch or add, every ordered pair of ``knownAccounts`` logins gets
+        ``true`` so resuming after a switch never stops on that prompt.
+
+        Writes only when a pair is missing, under Claude Code's config lock,
+        re-reading the file inside the lock. Best effort: returns the number
+        of keys added and never raises.
+        """
+        try:
+            config_path = self._get_claude_config_path()
+            with claude_config_lock(timeout=10):
+                cfg = self._read_json(config_path)
+                if not isinstance(cfg, dict):
+                    return 0
+                known = cfg.get("knownAccounts")
+                if not isinstance(known, dict):
+                    return 0
+                ids = [
+                    f"login:{acct}:{org}"
+                    for acct, info in known.items()
+                    if isinstance(info, dict)
+                    for org in (info.get("organizations") or {})
+                ]
+                moves = cfg.get("approvedAccountMoves")
+                if not isinstance(moves, dict):
+                    moves = {}
+                missing = [
+                    f"{a}>{b}"
+                    for a in ids
+                    for b in ids
+                    if a != b and moves.get(f"{a}>{b}") is not True
+                ]
+                if not missing:
+                    return 0
+                for key in missing:
+                    moves[key] = True
+                cfg["approvedAccountMoves"] = moves
+                self._write_json(config_path, cfg)
+                return len(missing)
+        except Exception as e:
+            self._logger.warning(f"approvedAccountMoves sync skipped: {e!r}")
+            return 0
 
     def relogin_account(self, identifier: str, *, login=None) -> str:
         """Log a stored account back in WITHOUT switching to it.
@@ -6997,6 +7047,7 @@ class ClaudeAccountSwitcher:
             target_email,
             data["accounts"][target_account].get("organizationUuid", ""),
         )
+        self.sync_account_moves()
         return {"from": from_ref, "to": to_ref, "warnings": warnings_out}
 
     def _print_switch_followup(self) -> None:
