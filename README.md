@@ -136,16 +136,19 @@ adopts it — but **only ever downward**: on a quiet machine the suggestion is 9
 and adopting that would hand back the reserve of someone who had deliberately set
 94.
 
-Under the burn rate is the **reset plan**, shown only while an account holds a
-limit reset that is about to expire:
+Under the burn rate, only the **resets to use now** are listed; an account that
+needs nothing from you is not there:
 
 | Line | Meaning |
 |---|---|
-| `PRESS` | Use it now. On the active account type `/limit-reset` in Claude Code, no switch; for another, `cfuel run N` first, or claude.ai → Settings → Usage |
-| `use up` | Burn these first, in this order, then use each one's reset by the date shown |
-| `wait` | Not yet: the window refills by itself before the reset expires |
-| `next` | What happens when the active account is spent. When resetting it and staying would leave others too little time, it says to move first and reset it from behind |
+| `PRESS` | Use it now at claude.ai/settings/usage, signed in as that account. The same account carries `← PRESS RESET NOW` in the list. Then press `f` here to fetch at once |
 | `pace` | What share of the next 7 days' budget is wasted if the last 30 minutes' speed is held around the clock — with the speed-up that fixes it, or how much slower would still do |
+
+cfuel cannot use a reset for you: Claude Code's `/limit-reset` covers 5-hour
+resets only, and the server refuses this kind of login.
+
+Usage is read every 1–5 minutes for the active account, 5–10 for the others and 3
+for one that is spent and holds a reset. Opening the screen, or `f`, reads now.
 
 ### ⑦ The accounts
 

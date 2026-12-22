@@ -1592,6 +1592,40 @@ class TestListAccountsUsage:
         entry = store.entries(ident2)["2"]
         assert entry.next_poll_at <= time_mod.time() + 1
 
+    def test_refresh_now_beats_the_plan_but_not_a_fresh_reading(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        import time as time_mod
+
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        switcher._write_json(switcher.sequence_file, sample_sequence_data)
+        store = switcher._usage_store
+        infos = switcher._build_accounts_info()
+        idents = {str(i[0]): (i[1], i[3] or "") for i in infos}
+        old = UsageStore(
+            switcher.backup_dir / "cache", clock=lambda: time_mod.time() - 90
+        )
+        for number, writer in (("1", store), ("2", old)):
+            writer.record(
+                {number: FetchRecord(usage={"seven_day": {"pct": 99}})}, idents
+            )
+            store.set_poll_plan({number: (time_mod.time() + 600.0, 600.0)}, idents)
+        fetched = []
+
+        def fetch(batch):
+            fetched.extend(str(info[0]) for info in batch)
+            return {
+                str(info[0]): FetchRecord(usage={"seven_day": {"pct": 0}})
+                for info in batch
+            }
+
+        with patch.object(switcher, "_run_usage_fetches", side_effect=fetch), \
+             patch.object(switcher, "_static_usage_sentinel", return_value=None):
+            assert switcher.refresh_usage_now(60.0) == {"2"}
+        assert fetched == ["2"]
+        assert store.entries(idents)["2"].last_good["seven_day"]["pct"] == 0
+
     def test_replan_new_active_failure_is_logged_not_raised(
         self, temp_home: Path, mock_claude_config: Path, caplog
     ):

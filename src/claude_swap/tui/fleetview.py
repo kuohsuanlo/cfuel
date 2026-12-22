@@ -19,9 +19,11 @@ would be a trap, since the engine keeps running from settings.json afterwards.
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from dataclasses import replace
+from pathlib import Path
 from datetime import datetime
 from typing import TYPE_CHECKING
 
@@ -116,16 +118,22 @@ _SPINNER = ("✻", "✽", "✳", "✢", "·", "✢", "✳", "✽")
 _INSTANCE_ACTIVE_WINDOW_S = 90.0
 
 
-#: A full transcript sweep is ~4 GB and a few seconds, and the answer moves
-#: only as work happens, so it runs on a thread this often and is cached to
-#: disk between launches.
-_LIFETIME_TTL_S = 15 * 60.0
+#: A first transcript sweep is tens of GB and minutes, so it runs on a thread
+#: and remembers how far into each file it read. Later ones, in this process or
+#: the next, read only what was appended.
+_LIFETIME_TTL_S = 60.0
+#: How often a sweep in progress publishes and saves what it has so far.
+_LIFETIME_SAVE_S = 10.0
+#: Set by the screen; without it nothing is kept on disk.
+_lifetime_cache_path: Path | None = None
+#: Share of the bytes a first sweep has covered; ``None`` once it is complete.
+_lifetime_progress: float | None = None
 _lifetime_lock = threading.Lock()
 _lifetime_total: float | None = None
 _lifetime_by_project: dict[str, list[float]] = {}
 _lifetime_by_model: dict[str, list[float]] = {}
 _lifetime_cost = 0.0
-_lifetime_snapshot: dict = {"cost": 0.0, "models": {}}
+_lifetime_snapshot: dict = {"cost": 0.0, "models": {}, "progress": None}
 _lifetime_stamp = 0.0
 _lifetime_thread: threading.Thread | None = None
 
@@ -161,22 +169,33 @@ def _encoded_project(path: str) -> str:
 #: reads are 63 of this machine's 66 billion tokens, so a shared 0.1× would
 #: overstate a 5.1 row four-fold. The official table lists it per model; so
 #: does this one.
-PRICE_DATE = "2026-09-29"
+PRICE_DATE = "2026-12-22"
+#: Haiku 5.5 charges five times as much for a whole request once its prompt
+#: passes 100k tokens, so those requests are tallied as a model of their own.
+_LONG_PROMPT_TOKENS = 100_000
+_LONG_PROMPT_MODEL = "claude-haiku-5-5"
+_LONG_PROMPT_SUFFIX = " >100k"
 _PRICES = {
+    "claude-fable-5-2": (8.0, 40.0, 0.2),
+    "claude-mythos-5-2": (8.0, 40.0, 0.2),
     "claude-fable-5-1": (10.0, 50.0, 0.25),
     "claude-mythos-5-1": (10.0, 50.0, 0.25),
     "claude-fable-5": (10.0, 50.0, 1.0),
     "claude-mythos-5": (10.0, 50.0, 1.0),
+    "claude-opus-5-6": (4.0, 20.0, 0.2),
     "claude-opus-5-5": (4.0, 20.0, 0.2),
     "claude-opus-5": (5.0, 25.0, 0.5),
     "claude-opus-4-8": (5.0, 25.0, 0.5),
     "claude-opus-4-7": (5.0, 25.0, 0.5),
     "claude-opus-4-6": (5.0, 25.0, 0.5),
     "claude-opus-4-5": (5.0, 25.0, 0.5),
-    "claude-sonnet-5-5": (2.0, 10.0, 0.2),
+    "claude-sonnet-5-6": (2.0, 10.0, 0.1),
+    "claude-sonnet-5-5": (2.0, 10.0, 0.1),
     "claude-sonnet-5": (2.0, 10.0, 0.2),
     "claude-sonnet-4-6": (3.0, 15.0, 0.3),
     "claude-sonnet-4-5": (3.0, 15.0, 0.3),
+    "claude-haiku-5-5 >100k": (0.5, 2.5, 0.05),
+    "claude-haiku-5-5": (0.1, 0.5, 0.01),
     "claude-haiku-4-5": (1.0, 5.0, 0.1),
 }
 #: Cache writes cost a premium over input on every model. Cache reads are per
@@ -203,61 +222,149 @@ def _model_price(model: str) -> tuple[float, ...] | None:
     return _PRICES[best] if best else None
 
 
-def _sweep_lifetime() -> None:
-    """Total every transcript on the machine. Runs on a background thread."""
-    global _lifetime_total, _lifetime_by_project, _lifetime_by_model
-    global _lifetime_cost, _lifetime_stamp
+def _load_lifetime_cache() -> dict[str, dict]:
+    """``path -> {"at": bytes read, "models": {model: counts}}`` from disk."""
     import json
 
-    from claude_swap.paths import get_claude_config_home
+    if _lifetime_cache_path is None:
+        return {}
+    try:
+        data = json.loads(_lifetime_cache_path.read_text(encoding="utf-8"))
+        files = data["files"] if data["version"] == 1 else {}
+        return {
+            path: row for path, row in files.items()
+            if isinstance(row["at"], int) and all(
+                len(counts) == len(_USAGE_FIELDS)
+                for counts in row["models"].values()
+            )
+        }
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
+
+
+def _save_lifetime_cache(files: dict[str, dict]) -> None:
+    import json
+
+    if _lifetime_cache_path is None:
+        return
+    try:
+        _lifetime_cache_path.parent.mkdir(parents=True, exist_ok=True)
+        scratch = _lifetime_cache_path.with_suffix(f".{os.getpid()}.tmp")
+        scratch.write_text(
+            json.dumps({"version": 1, "files": files}), encoding="utf-8"
+        )
+        os.replace(scratch, _lifetime_cache_path)
+    except OSError:
+        pass  # costs the next launch a re-read, nothing else
+
+
+def _tally_transcript(handle, row: dict) -> None:
+    """Add the complete lines after ``row["at"]`` to its per-model counts."""
+    import json
+
+    handle.seek(row["at"])
+    for raw in handle:
+        if not raw.endswith(b"\n"):
+            break  # still being written; next time starts from here
+        row["at"] += len(raw)
+        if b'"usage"' not in raw:
+            continue
+        try:
+            record = json.loads(raw)
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if not isinstance(record, dict) or record.get("type") != "assistant":
+            continue
+        message = record.get("message") or {}
+        usage = message.get("usage") or {}
+        model = message.get("model")
+        if not isinstance(usage, dict) or not isinstance(model, str):
+            continue
+        counts = [float(usage.get(field) or 0.0) for field in _USAGE_FIELDS]
+        if not sum(counts):
+            continue
+        if model.startswith(_LONG_PROMPT_MODEL) and (
+            sum(counts) - counts[1] > _LONG_PROMPT_TOKENS
+        ):
+            model = _LONG_PROMPT_MODEL + _LONG_PROMPT_SUFFIX
+        bucket = row["models"].setdefault(model, [0.0] * len(counts))
+        for index, value in enumerate(counts):
+            bucket[index] += value
+
+
+def _publish_lifetime(files: dict[str, dict], progress: float | None) -> None:
+    global _lifetime_total, _lifetime_by_project, _lifetime_by_model
+    global _lifetime_cost, _lifetime_progress
 
     by_project: dict[str, list[float]] = {}
     by_model: dict[str, list[float]] = {}
-    total = 0.0
-    try:
-        paths = list((get_claude_config_home() / "projects").glob("*/*.jsonl"))
-    except OSError:
-        paths = []
-    for path in paths:
-        project = path.parent.name
-        try:
-            with path.open("rb") as handle:
-                for raw in handle:
-                    if b'"usage"' not in raw:
-                        continue
-                    try:
-                        record = json.loads(raw)
-                    except (ValueError, UnicodeDecodeError):
-                        continue
-                    if record.get("type") != "assistant":
-                        continue
-                    message = record.get("message") or {}
-                    usage = message.get("usage") or {}
-                    model = message.get("model")
-                    if not isinstance(usage, dict) or not isinstance(model, str):
-                        continue
-                    counts = [
-                        float(usage.get(field) or 0.0) for field in _USAGE_FIELDS
-                    ]
-                    tokens = sum(counts)
-                    if not tokens:
-                        continue
-                    total += tokens
-                    bucket = by_model.setdefault(model, [0.0, 0.0, 0.0, 0.0])
-                    for index, value in enumerate(counts):
-                        bucket[index] += value
-                    rates = _model_price(model)
-                    cost = _price(counts, rates) if rates else 0.0
-                    row = by_project.setdefault(project, [0.0, 0.0])
-                    row[0] += tokens
-                    row[1] += cost
-        except OSError:
-            continue
+    for path, row in files.items():
+        project = by_project.setdefault(Path(path).parent.name, [0.0, 0.0])
+        for model, counts in row["models"].items():
+            rates = _model_price(model)
+            project[0] += sum(counts)
+            project[1] += _price(counts, rates) if rates else 0.0
+            bucket = by_model.setdefault(model, [0.0] * len(counts))
+            for index, value in enumerate(counts):
+                bucket[index] += value
+    by_project = {name: row for name, row in by_project.items() if row[0]}
     with _lifetime_lock:
-        _lifetime_total = total or None
+        _lifetime_total = sum(row[0] for row in by_project.values()) or None
         _lifetime_by_project = by_project
         _lifetime_by_model = by_model
         _lifetime_cost = sum(row[1] for row in by_project.values())
+        _lifetime_progress = progress
+
+
+def _sweep_lifetime() -> None:
+    """Total every transcript on the machine. Runs on a background thread."""
+    global _lifetime_stamp
+
+    from claude_swap.paths import get_claude_config_home
+
+    # A transcript that is gone keeps its row: it was spent all the same.
+    files = _load_lifetime_cache()
+    sizes: dict[str, int] = {}
+    try:
+        for path in (get_claude_config_home() / "projects").glob("*/*.jsonl"):
+            try:
+                sizes[str(path)] = path.stat().st_size
+            except OSError:
+                continue
+    except OSError:
+        pass
+    for path, size in sizes.items():
+        if size < files.get(path, {"at": 0})["at"]:
+            del files[path]  # rewritten shorter: the offset means nothing now
+    whole = sum(sizes.values()) or 1
+    first = sum(row["at"] for path, row in files.items() if path in sizes)
+    # Only a real backlog is worth a percentage; an append is over in a blink.
+    backlog = whole - first > 0.02 * whole
+
+    def progress() -> float | None:
+        read = sum(row["at"] for path, row in files.items() if path in sizes)
+        return min(1.0, read / whole) if backlog else None
+
+    if files:
+        _publish_lifetime(files, progress())
+    saved = time.time()
+    # Smallest first, so most projects have a figure within seconds.
+    for path in sorted(sizes, key=lambda name: sizes[name]):
+        row = files.setdefault(path, {"at": 0, "models": {}})
+        if sizes[path] <= row["at"]:
+            continue
+        try:
+            with open(path, "rb") as handle:
+                _tally_transcript(handle, row)
+        except OSError:
+            continue
+        if time.time() - saved >= _LIFETIME_SAVE_S:
+            _publish_lifetime(files, progress())
+            _save_lifetime_cache(files)
+            saved = time.time()
+    _publish_lifetime(files, None)
+    _save_lifetime_cache(files)
+    with _lifetime_lock:
         _lifetime_stamp = time.time()
 
 
@@ -299,6 +406,7 @@ def lifetime_tokens() -> tuple[float | None, dict[str, list[float]]]:
         stamp = _lifetime_stamp
         _lifetime_snapshot["cost"] = _lifetime_cost
         _lifetime_snapshot["models"] = dict(_lifetime_by_model)
+        _lifetime_snapshot["progress"] = _lifetime_progress
     if time.time() - stamp >= _LIFETIME_TTL_S and (
         _lifetime_thread is None or not _lifetime_thread.is_alive()
     ):
@@ -493,6 +601,11 @@ _PET_GAP_MIN = 2
 # How long one replay of the coming week is reused for.
 _OUTLOOK_TTL_S = 5.0
 
+# "Fetch now" leaves alone what was read this recently: each account has about
+# thirty reads an hour, shared with every other machine watching it.
+_KEY_REFRESH_AGE_S = 20.0
+_START_REFRESH_AGE_S = 60.0
+
 # Working sessions listed by name on a narrow screen before "+N more".
 _NARROW_SESSIONS = 6
 
@@ -509,6 +622,8 @@ class FleetScreen(Screen):
         Binding("right", "threshold_step(1)", "+1%"),
         Binding("enter", "confirm", "Confirm"),
         Binding("r", "apply_recommended", "Use suggested"),
+        Binding("f", "refresh_usage", "Fetch now"),
+        Binding("i", "toggle_idle", "Show idle"),
         Binding("h", "toggle_status", "Hide log"),
         Binding("m", "toggle_usage", "Hide usage"),
         Binding("q", "app.quit", "Quit"),
@@ -545,6 +660,9 @@ class FleetScreen(Screen):
         # tick because process inspection is far too slow for frame rate.
         self._instance_groups: list[tuple[str, str, str, str]] = []
         self._show_usage = True
+        # Idle sessions are a count until asked for: two dozen of them pushed
+        # the ones actually spending quota, and the costs, out of sight.
+        self._show_idle = False
         # Columns the account list occupies, so the pet knows what is left.
         self._list_width = 0
         self._pet_layout: tuple[bool, int] | None = None
@@ -596,10 +714,17 @@ class FleetScreen(Screen):
             cache_path=self.app.switcher.backup_dir / "sky.json",
             location=getattr(self._settings, "location", None),
         )
+        global _lifetime_cache_path
+        _lifetime_cache_path = (
+            self.app.switcher.backup_dir / "cache" / "lifetime.json"
+        )
         self._apply_width()
         self.watch(self.app, "snapshot", self._on_snapshot)
         self.watch(self.app, "theme", self._on_theme_change)
         self._start_engine()
+        # Opening the screen is asking for current figures, not for whatever
+        # the last ten-minute poll left behind.
+        self._refresh_usage(_START_REFRESH_AGE_S)
         # ONE timer, at the animation rate. Two timers were tried — a slow one
         # for the data and a fast one for the pet — and the fast one silently
         # never fired: measured, `_animate` was entered zero times in four
@@ -957,6 +1082,43 @@ class FleetScreen(Screen):
             min(spec.hi, max(spec.lo, self._settings.threshold + delta))
         )
 
+    def _refresh_usage(self, min_age_s: float) -> None:
+        switcher = self.app.switcher
+
+        def work() -> None:
+            asked = switcher.refresh_usage_now(min_age_s)
+            try:
+                self.app.call_from_thread(done, asked)
+            except Exception:
+                pass  # screen tearing down
+
+        def done(asked: set[str]) -> None:
+            if not self.is_attached:
+                return
+            self._outlook = None
+            self.app.request_refresh()
+            if self._engine is not None:
+                self._engine.wake()
+            if min_age_s < _START_REFRESH_AGE_S:
+                self._log_note(
+                    f"fetched {len(asked)} accounts" if asked
+                    else "every account was fetched moments ago"
+                )
+
+        self.run_worker(
+            work, thread=True, group="refresh-usage", exclusive=True,
+            exit_on_error=False, name="usage-refresh",
+        )
+
+    def action_refresh_usage(self) -> None:
+        """Fetch every account now, e.g. right after using a reset."""
+        self._log_note("fetching usage…")
+        self._refresh_usage(_KEY_REFRESH_AGE_S)
+
+    def action_toggle_idle(self) -> None:
+        self._show_idle = not self._show_idle
+        self._display_tick()
+
     def action_toggle_usage(self) -> None:
         """Hide the token figures — for looking at, not for a screen share."""
         self._show_usage = not self._show_usage
@@ -1276,7 +1438,7 @@ class FleetScreen(Screen):
         if self._narrow:
             self._render_table(plan, now, palette)
         else:
-            self._render_accounts(segments, now, palette)
+            self._render_accounts(segments, plan, now, palette)
         self._render_log(palette)
 
     def _tier_style(self, segment: fleet.FleetSegment, palette: Palette) -> str:
@@ -2209,15 +2371,11 @@ class FleetScreen(Screen):
         decides when the active account is spent and how many resets can be
         earned before they expire.
         """
-        limit = self._settings.threshold if self._settings else 100.0
-        rate = self._weekly_rate(plan.active.number) if plan.active else None
         lines = brief.plan_lines(
             plan,
             now,
-            threshold=limit,
             width=self._content_width(),
             narrow=self._narrow,
-            pct_per_s=rate,
             outlook=self._outlook[2] if self._outlook else None,
             average_pct_per_s=self._outlook[1] if self._outlook else None,
         )
@@ -2422,7 +2580,11 @@ class FleetScreen(Screen):
         return text
 
     def _render_accounts(
-        self, segments: list[fleet.FleetSegment], now: float, palette: Palette
+        self,
+        segments: list[fleet.FleetSegment],
+        plan: reset_plan.ResetPlan,
+        now: float,
+        palette: Palette,
     ) -> None:
         """The account list, in `cfuel list`'s own format.
 
@@ -2461,6 +2623,9 @@ class FleetScreen(Screen):
             text.append(f" [{account.display_tag}]", style=palette.muted)
             if account.is_active:
                 text.append("  (active)", style=f"bold {palette.accent}")
+            advice = plan.by_number.get(str(account.number))
+            if advice is not None and advice.kind == reset_plan.PRESS:
+                text.append("  ← PRESS RESET NOW", style=f"bold {palette.sev_crit}")
             # A DEAD REFRESH LINEAGE IS NOT A RATE LIMIT, and nothing on this
             # screen said so. `invalid_grant` means the stored token can never
             # be renewed — the engine keeps rotating onto the account and every
@@ -2572,6 +2737,9 @@ class FleetScreen(Screen):
         text = Text(no_wrap=True, overflow="ellipsis")
         text.append("API pricing", style=f"bold {palette.foreground}")
         text.append(f"  rates {PRICE_DATE}", style=palette.track)
+        progress = _lifetime_snapshot.get("progress")
+        if progress is not None:
+            text.append(f"  counting {progress:.0%}", style=palette.sev_warn)
         width = max(len(name) for name, _c, _r in priced)
         total = 0.0
         for name, counts, rates in priced:
@@ -2601,6 +2769,9 @@ class FleetScreen(Screen):
             f"Sessions ({len(rows)} on this account):",
             style=f"bold {palette.foreground}",
         )
+        busy = [row for row in rows if row[1] == "busy"]
+        hidden = 0 if self._show_idle else len(rows) - len(busy)
+        rows = busy if hidden else rows
         total, by_project = lifetime_tokens() if self._show_usage else (None, {})
         if total is not None:
             text.append("    all time  ", style=palette.track)
@@ -2609,7 +2780,7 @@ class FleetScreen(Screen):
             if cost:
                 text.append("  ·  ", style=palette.track)
                 text.append(f"${cost:,.0f}", style=palette.sev_ok)
-        width = max(len(name) for name, *_rest in rows)
+        width = max((len(name) for name, *_rest in rows), default=0)
         for name, status, project, real, model_field in rows:
             model, _, live = model_field.partition("\x00")
             working = status == "busy"
@@ -2649,6 +2820,8 @@ class FleetScreen(Screen):
                     text.append(f"  {_compact_count(row[0])}", style=palette.muted)
                     if row[1]:
                         text.append(f"  ${row[1]:,.0f}", style=palette.track)
+        if hidden:
+            text.append(f"\n  +{hidden} idle  (i to show)", style=palette.track)
         try:
             self.query_one("#fleet-instances", Static).update(text)
         except Exception:

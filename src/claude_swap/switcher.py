@@ -1817,6 +1817,36 @@ class ClaudeAccountSwitcher:
             accounts_info, fetch=fetch, scheduled=scheduled
         )
 
+    def refresh_usage_now(self, min_age_s: float) -> set[str]:
+        """Re-read every account older than ``min_age_s``, ahead of its plan.
+
+        For the moment the reader KNOWS the stored figures are wrong: a reset
+        used on the web leaves an idle account showing 99% until its next
+        ten-minute poll. Only plans are pulled forward; ``reserve`` still
+        refuses a slot in backoff, claimed, or with a dead token, and
+        ``min_age_s`` keeps a held key from spending the hourly budget.
+        Returns the accounts asked for.
+        """
+        accounts_info = self._build_accounts_info()
+        identities = {
+            str(num): (email, org_uuid or "")
+            for num, email, _org, org_uuid, _active, _creds, _alias in accounts_info
+        }
+        now = self._usage_store.clock()
+        due = {
+            num: entry
+            for num, entry in self._usage_store.entries(identities).items()
+            if entry.fetched_at is None or now - entry.fetched_at >= min_age_s
+        }
+        if not due:
+            return set()
+        self._usage_store.set_poll_plan(
+            {num: (now, entry.poll_interval_s) for num, entry in due.items()},
+            identities,
+        )
+        self._collect_usage_entries(accounts_info, fetch=set(due))
+        return set(due)
+
     def accounts_snapshot(self, fetch: set[str] | None = None) -> AccountsSnapshot:
         """One-pass structured snapshot of every managed account, for the TUI.
 
@@ -5509,7 +5539,7 @@ class ClaudeAccountSwitcher:
             ),
         )
         return table, brief.plan_lines(
-            plan, now, threshold=settings.threshold, width=width, narrow=narrow
+            plan, now, width=width, narrow=narrow
         )
 
     def _active_account_usage(

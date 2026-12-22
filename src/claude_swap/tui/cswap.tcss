@@ -265,9 +265,11 @@ AddTokenModal Input {
     margin-top: 1;
 }
 
+/* The costs keep the right-hand side whatever the sessions need: these give
+   way (each row ends in an ellipsis), the figures do not. */
 #fleet-instances {
     height: auto;
-    width: auto;
+    width: 1fr;
 }
 
 /* Beside the sessions, not under them: it answers where the spend went,

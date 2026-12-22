@@ -79,7 +79,7 @@ class TestAdvice:
         assert kind(usage(99, 24, 119 * 24)) == KEEP
         assert not brief.plan_lines(
             plan(account(1, usage(99, 24, 119 * 24)), account(2, usage(0, 9))),
-            NOW, threshold=99, width=200, narrow=False,
+            NOW, width=200, narrow=False,
         )
 
     def test_last_call_presses_whatever_was_used(self):
@@ -236,8 +236,8 @@ class TestBrief:
         )
         outlook = reset_plan.project(self.ACCOUNTS, 1 / 336, NOW, threshold=99)
         rows_plan = brief.plan_lines(
-            result, NOW, threshold=99, width=width, narrow=True,
-            pct_per_s=1 / 336, outlook=outlook, average_pct_per_s=1 / 336,
+            result, NOW, width=width, narrow=True,
+            outlook=outlook, average_pct_per_s=1 / 336,
         )
         assert all(brief.cells(line) <= width for line in text(rows + rows_plan))
         table = text(rows)
@@ -263,22 +263,37 @@ class TestBrief:
             self.ACCOUNTS, plan(*self.ACCOUNTS), NOW, threshold=99, width=60
         ))[0]
 
-    def test_active_and_nearly_spent_says_press_here(self):
-        result = plan(
-            account(1, usage(96, 135, 75), is_active=True), account(2, usage(0, 100))
+    def test_only_the_reset_to_press_now_is_listed(self):
+        """#1 has to be burned first and #3 refills by itself: neither needs a
+        hand on it, so neither is on the list or marked in the table."""
+        fleet = (
+            account(1, usage(0, 160, 75)),
+            account(2, usage(99, 125, 75)),
+            account(3, usage(99, 15, 75)),
+            account(8, usage(69, 135, 75), is_active=True),
         )
-        first = text(brief.plan_lines(
-            result, NOW, threshold=99, width=200, narrow=False
-        ))[0]
-        assert "PRESS" in first and "/limit-reset" in first and "no switch" in first
+        result = plan(*fleet)
+        assert {item.kind for item in result.advice} == {PRESS, BURN, WAIT}
+        (line,) = text(brief.plan_lines(result, NOW, width=200, narrow=False))
+        assert "PRESS  2 user2 99%" in line and brief.RESET_URL in line
+        assert "user2@example.com" in line
+        # The command Claude Code refuses for a weekly reset.
+        assert "/limit-reset" not in line
+        rows = text(brief.table_lines(fleet, result, NOW, threshold=99, width=80))
+        assert [("PRESS" in row) for row in rows[1:]] == [False, True, False, False]
+        assert not any("wait" in row or " use " in row for row in rows)
+
+    def test_nothing_to_press_says_nothing(self):
+        result = plan(account(1, usage(10, 160, 75), is_active=True))
+        assert not brief.plan_lines(result, NOW, width=200, narrow=False)
 
     def test_the_pace_line_names_the_waste_and_the_cure(self):
         only = (account(1, usage(0, 50), is_active=True),)
         out = reset_plan.project(only, 1 / H, NOW, threshold=99)
         for width, narrow in ((200, False), (36, True)):
             line = text(brief.plan_lines(
-                plan(*only), NOW, threshold=99, width=width, narrow=narrow,
-                pct_per_s=1 / H, outlook=out, average_pct_per_s=1 / H,
+                plan(*only), NOW, width=width, narrow=narrow,
+                outlook=out, average_pct_per_s=1 / H,
             ))[-1]
             assert "wastes 49%" in line and "2.0×" in line and "1%" in line
             assert len(line) <= width

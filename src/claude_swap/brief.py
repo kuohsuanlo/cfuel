@@ -20,11 +20,8 @@ from unicodedata import east_asian_width
 
 from claude_swap import oauth
 from claude_swap.reset_plan import (
-    BURN,
-    KEEP,
     NEGLIGIBLE_PCT,
     PRESS,
-    WAIT,
     PlanAccount,
     Projection,
     ResetAdvice,
@@ -107,12 +104,9 @@ def _scoped(usage: dict | None) -> list[tuple[str, float]]:
     ]
 
 
-_DO: dict[str, Span] = {
-    PRESS: ("PRESS", "crit"),
-    BURN: ("use", "ok"),
-    WAIT: ("wait", "muted"),
-    KEEP: ("keep", "track"),
-}
+#: Where a reset is used. Claude Code's own ``/limit-reset`` answers "a 5-hour
+#: limit reset isn't available" for a weekly one, so the page is the way.
+RESET_URL = "https://claude.ai/settings/usage"
 
 
 def table_lines(
@@ -198,9 +192,8 @@ def table_lines(
         advice = plan.by_number.get(account.number)
         if account.number in dead:
             line.append((f"{'LOGIN':<5}", "crit"))
-        elif advice is not None:
-            text, tone = _DO[advice.kind]
-            line.append((f"{text:<5}", tone))
+        elif advice is not None and advice.kind == PRESS:
+            line.append((f"{'PRESS':<5}", "crit"))
         else:
             line.append((" " * 5, "track"))
         used = sum(cells(text) for text, _ in line)
@@ -235,90 +228,38 @@ def plan_lines(
     plan: ResetPlan,
     now: float,
     *,
-    threshold: float,
     width: int,
     narrow: bool,
-    pct_per_s: float | None = None,
     outlook: Projection | None = None,
     average_pct_per_s: float | None = None,
 ) -> list[Line]:
-    """What to do with the resets, most urgent first; empty without any.
+    """The resets to use NOW, and whether this speed wastes any quota.
 
-    Wide terminals get the reason beside each instruction; narrow ones get the
-    instruction, since the table under it already carries the numbers.
+    Only what needs a hand on it: accounts to burn first or leave alone are
+    the engine's business, and listing them beside the one to press made the
+    reader work out which line was the instruction.
     """
-    press, burn, wait = plan.of(PRESS), plan.of(BURN), plan.of(WAIT)
-    if not (press or burn or wait or outlook):
-        return []
     lines: list[Line] = []
 
     def lead(word: str, tone: str) -> Span:
         return (f"{word} " if narrow else f"{word:<7}", tone)
 
+    press = plan.of(PRESS)
     for item in press:
+        reason = _press_reason(item, now)
         line: Line = [
             lead("PRESS", "crit"),
             (_who(item), "strong"),
             (f" {item.used_pct:.0f}%", "crit"),
         ]
-        reason = _press_reason(item, now)
         if reason:
             line.append((f" {reason}", "warn"))
-        if item.is_active:
-            line.append((" type /limit-reset", "accent"))
-            if not narrow:
-                line.append((" in Claude Code, no switch", "muted"))
-        elif not narrow:
-            line.append((
-                f"  cfuel run {item.number} → /limit-reset", "accent",
-            ))
-            line.append((", or claude.ai → Settings → Usage", "muted"))
-            if item.refill_ts is not None and not reason:
-                line.append((
-                    f"   date stays {clock_text(item.refill_ts)}", "muted"
-                ))
-        lines.append(line)
-    if narrow and any(not item.is_active for item in press):
-        lines.append([("  cfuel run N → /limit-reset", "muted")])
-
-    if burn:
-        line = [lead("use up", "ok")]
-        for index, item in enumerate(burn):
-            if index:
-                line.append((" → ", "track"))
-            line.append((item.number if narrow else _who(item), "strong"))
-            if not narrow:
-                line.append((f" {item.used_pct:.0f}%", "muted"))
-        ends = [item.expires_ts for item in burn if item.expires_ts is not None]
-        if ends:
-            line.append((
-                f", by {clock_text(min(ends), now=now)}" if narrow
-                else f"   press each once spent, by {clock_text(min(ends))}"
-                f" ({span_text(min(ends) - now)})",
-                "muted",
-            ))
-        lines.append(line)
-
-    if wait:
-        line = [lead("wait", "muted")]
-        ordered = sorted(wait, key=lambda item: item.refill_ts or 0.0)
-        for index, item in enumerate(ordered):
-            if index:
-                line.append((" · ", "track"))
-            line.append((item.number if narrow else _who(item), "strong"))
-            if item.refill_ts is not None:
-                line.append((f" {span_text(item.refill_ts - now)}", "muted"))
         if not narrow:
-            line.append((
-                "   do not press yet: these refill by themselves first", "muted"
-            ))
+            line.append((f"  → {RESET_URL}", "accent"))
+            line.append((f"  signed in as {item.label}, then f here", "muted"))
         lines.append(line)
-
-    after = _after_active(plan, threshold, pct_per_s, narrow, outlook) if (
-        press or burn or wait
-    ) else []
-    if after:
-        lines.append([lead("next", "muted"), *after])
+    if narrow and press:
+        lines.append([(f" {RESET_URL.removeprefix('https://')}", "accent")])
     if outlook is not None and average_pct_per_s:
         lines.append([
             lead("pace", "muted"),
@@ -380,56 +321,3 @@ def eta_text(
     if hours < 1:
         return f"{max(1, round(hours * 60))}m"
     return f"{hours:.1f}h" if hours < 24 else f"{hours / 24:.0f}d"
-
-
-def _after_active(
-    plan: ResetPlan, threshold: float, pct_per_s: float | None, narrow: bool,
-    outlook: Projection | None,
-) -> Line:
-    """What happens when the active account is spent."""
-    active = plan.active
-    if active is None:
-        return []
-    mine = plan.by_number.get(active.number)
-    if mine is not None and mine.kind == PRESS:
-        return []  # already the first line
-    eta = eta_text(plan.active_used, threshold, pct_per_s)
-    line: Line = [
-        (active.number if narrow else f"{active.number} {_short(active.label)}", "strong"),
-        # The narrow burn line right above already says when.
-        (f" spent{f' in {eta}' if eta and not narrow else ''} → ", "muted"),
-    ]
-    if mine is not None and mine.kind == BURN and plan.next_number is None:
-        line.append(("/limit-reset", "accent"))
-        if not narrow:
-            line.append((" there keeps it going", "muted"))
-    elif mine is not None and mine.kind == BURN:
-        target = plan.next_number if narrow else (
-            f"{plan.next_number} {_short(plan.next_label)}"
-        )
-        if outlook is not None and not outlook.should_move:
-            line.append(("/limit-reset", "accent"))
-            line.append((
-                f", else {target}" if narrow
-                else f" there keeps it going, no switch (else {target})", "muted",
-            ))
-        elif outlook is not None:
-            line.append((target, "strong"))
-            line.append((f", then reset {active.number}", "accent"))
-            if not narrow:
-                line.append((
-                    f"   (resetting first and staying wastes "
-                    f"{outlook.stay_cost:.0f} points more)", "muted",
-                ))
-        else:
-            # No measured speed to price the choice with: state both.
-            line.append((target, "strong"))
-            line.append((
-                ", or /limit-reset" if narrow
-                else ", or /limit-reset there to stay without a switch", "muted",
-            ))
-    elif plan.next_number:
-        line.append((f"{plan.next_number} {_short(plan.next_label)}", "strong"))
-    else:
-        line.append(("nothing else has quota left", "warn"))
-    return line

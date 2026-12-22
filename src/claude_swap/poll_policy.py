@@ -102,6 +102,10 @@ CANDIDATE_MAX_INTERVAL_S = 600.0
 # forward.
 EXHAUSTED_INTERVAL_S = 600.0
 
+# Used this much, with a limit reset in hand, an account is polled at the
+# normal floor instead of drifting out to ten minutes (see ``awaits_reset``).
+AWAITS_RESET_PCT = 95.0
+
 # A window whose binding pct moved at least this much between polls is being
 # consumed somewhere (this machine, another PC, session mode) → tighten; an
 # unmoved one backs off toward its ceiling.
@@ -192,6 +196,19 @@ def parse_reset_ts(resets_at: str | None) -> float | None:
         return None
 
 
+def awaits_reset(usage: dict | None) -> bool:
+    """Spent for the week and holding a reset: a person may use it any moment.
+
+    Nothing announces that they did, and until the next poll the account reads
+    as spent and stays out of rotation.
+    """
+    window = usage.get("seven_day") if usage else None
+    bucket = usage.get("resets") if usage else None
+    pct = window.get("pct") if isinstance(window, dict) else None
+    left = bucket.get("left") if isinstance(bucket, dict) else None
+    return bool(left) and isinstance(pct, (int, float)) and pct >= AWAITS_RESET_PCT
+
+
 def plan_after_fetch(
     *,
     prev_interval_s: float | None,
@@ -257,6 +274,8 @@ def plan_after_fetch(
         # before the previously advertised timestamp. Preserve a wider
         # post-429 interval if congestion control already selected one.
         interval = max(interval, EXHAUSTED_INTERVAL_S)
+    if awaits_reset(new_usage) and not recent_429:
+        interval = min(interval, MIN_INTERVAL_S)
 
     next_poll = now + interval * (1.0 + JITTER_FRAC * (2.0 * rng() - 1.0))
     if headroom is not None and headroom <= 0:

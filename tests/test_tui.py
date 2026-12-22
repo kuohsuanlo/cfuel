@@ -123,6 +123,7 @@ class FakeSwitcher:
         )
         self.calls: list[tuple] = []
         self.fetch_sets: list[set[str] | None] = []
+        self.usage_refreshes: list[float] = []
 
     # -- surface the TUI consumes ------------------------------------------
 
@@ -136,6 +137,10 @@ class FakeSwitcher:
 
     def current_account_number(self) -> str | None:
         return self.active
+
+    def refresh_usage_now(self, min_age_s: float) -> set[str]:
+        self.usage_refreshes.append(min_age_s)
+        return {a.number for a in self._accounts}
 
     def switch_to(
         self, identifier: str, json_output: bool = False, force: bool = False
@@ -1910,9 +1915,28 @@ class TestFleetScreen:
         async with app.run_test(size=(160, 50)) as pilot:
             await settle(pilot)
             plan = self._text(app, "#fleet-plan")
-            assert "PRESS  2 user2 99%" in plan and "/limit-reset" in plan
-            assert "use up 1 user1 40%" in plan
+            assert "PRESS  2 user2 99%" in plan
+            assert "claude.ai/settings/usage" in plan
+            assert "user1" not in plan  # nothing to press there yet
+            rows = self._text(app, "#fleet-accounts").splitlines()
+            marked = [row for row in rows if "PRESS RESET NOW" in row]
+            assert len(marked) == 1 and marked[0].strip().startswith("2:")
             assert app.screen.query_one("#fleet-plan").display
+
+    async def test_f_fetches_again_and_so_does_opening_the_screen(
+        self, tmp_path, fake_fleet_engine
+    ):
+        """A reset used on the web left the account at 99% for ten minutes,
+        and reopening the screen read the same stored figure back."""
+        fake = self._fleet(tmp_path)
+        app = _fleet_app(fake)
+        async with app.run_test(size=(160, 50)) as pilot:
+            await settle(pilot)
+            assert len(fake.usage_refreshes) == 1
+            await pilot.press("f")
+            await settle(pilot)
+            assert len(fake.usage_refreshes) == 2
+            assert fake.usage_refreshes[1] < fake.usage_refreshes[0]
 
     async def test_no_resets_no_plan_block(self, tmp_path, fake_fleet_engine):
         app = _fleet_app(self._fleet(tmp_path))
@@ -2590,7 +2614,7 @@ class TestRunningInstancesShowActivity:
     carry the title the user gave it.
     """
 
-    async def _rendered(self, tmp_path, rows):
+    async def _rendered(self, tmp_path, rows, show_idle=True):
         from textual.widgets import Static
 
         from claude_swap.tui.app import CswapApp
@@ -2602,6 +2626,8 @@ class TestRunningInstancesShowActivity:
         async with app.run_test(size=(140, 46)) as pilot:
             await settle(pilot)
             app.screen._instance_groups = rows
+            app.screen._show_idle = show_idle
+            app.screen._ticks = 0  # one spinner frame is the idle dot itself
             app.screen._render_instances(Palette.DARK)
             rendered = app.screen.query_one("#fleet-instances", Static).render()
             return rendered.plain if hasattr(rendered, "plain") else str(rendered)
@@ -2622,6 +2648,39 @@ class TestRunningInstancesShowActivity:
         # window for the whole fleet, and every account exhausted on Fable
         # then reads as unusable — asked repeatedly before this column existed.
         assert "Fable 5" in text and "Opus 5" in text, text
+
+    async def test_idle_sessions_are_a_count_until_asked_for(
+        self, tmp_path, fake_fleet_engine
+    ):
+        text = await self._rendered(tmp_path, self.ROWS, show_idle=False)
+        assert "kenshi-zone-mc" in text and "grimac-reloaded" not in text
+        assert "Sessions (2 on this account)" in text and "+1 idle" in text
+        none = await self._rendered(tmp_path, self.ROWS[1:], show_idle=False)
+        assert "+1 idle" in none and "grimac-reloaded" not in none
+
+    async def test_the_costs_keep_the_right_hand_side(
+        self, tmp_path, fake_fleet_engine, monkeypatch
+    ):
+        from claude_swap.tui import fleetview
+
+        monkeypatch.setattr(fleetview, "lifetime_tokens", lambda: (1e9, {}))
+        monkeypatch.setitem(
+            fleetview._lifetime_snapshot, "models",
+            {"claude-opus-5-6": [0.0, 1e6, 1e9, 0.0]},
+        )
+        app = _fleet_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+        async with app.run_test(size=(120, 60)) as pilot:
+            await settle(pilot)
+            app.screen._show_idle = True
+            app.screen._instance_groups = [
+                ("n" * 60, "busy", "~/" + "p" * 60, "/x", "Opus 5.6")
+            ]
+            app.screen._render_instances(fleetview.Palette.DARK)
+            app.screen._render_pricing(fleetview.Palette.DARK)
+            await pilot.pause()
+            costs = app.screen.query_one("#fleet-pricing").region
+            assert costs.width > 50 and costs.right <= 120
+            assert costs.x >= app.screen.query_one("#fleet-instances").region.right
 
     async def test_a_busy_session_gets_the_spinner(
         self, tmp_path, fake_fleet_engine
@@ -2779,6 +2838,13 @@ class TestLifetimeTokens:
                     }) + "\n")
         return tmp_path
 
+    @pytest.fixture(autouse=True)
+    def _no_leftover_cache(self, monkeypatch):
+        """A screen opened by an earlier test points this at ITS directory."""
+        from claude_swap.tui import fleetview
+
+        monkeypatch.setattr(fleetview, "_lifetime_cache_path", None)
+
     def _sweep(self, tmp_path, per_project, monkeypatch):
         from claude_swap.tui import fleetview
 
@@ -2799,6 +2865,79 @@ class TestLifetimeTokens:
         assert by_project["-a"][0] == 30.0
         assert by_project["-b"][0] == 5.0
         assert by_project["-a"][1] == pytest.approx(30 * 25.0 / 1e6)
+
+    def test_a_second_sweep_reads_only_what_was_appended(
+        self, tmp_path, monkeypatch
+    ):
+        """Starting over on 20 GB at every launch meant no figure for minutes."""
+        import json
+
+        from claude_swap.tui import fleetview
+
+        monkeypatch.setattr(
+            fleetview, "_lifetime_cache_path", tmp_path / "cache" / "lifetime.json"
+        )
+        total, _ = self._sweep(tmp_path, {"-a": [10, 20], "-b": [5]}, monkeypatch)
+        assert total == 35.0
+        line = json.dumps({"type": "assistant", "message": {
+            "model": "claude-opus-5", "usage": {"output_tokens": 7}}})
+        grown = next((tmp_path / "projects" / "-b").glob("*.jsonl"))
+        with grown.open("a", encoding="utf-8") as handle:
+            handle.write(line + "\n" + line[:20])  # the last one mid-write
+        read = []
+        tally = fleetview._tally_transcript
+
+        def spy(handle, row):
+            before = row["at"]
+            tally(handle, row)
+            read.append((handle.name, row["at"] - before))
+
+        monkeypatch.setattr(fleetview, "_tally_transcript", spy)
+        fleetview._sweep_lifetime()
+        assert fleetview._lifetime_total == 42.0
+        assert read == [(str(grown), len(line) + 1)]
+        assert fleetview._lifetime_progress is None
+        # The unfinished line counts once it is finished.
+        with grown.open("a", encoding="utf-8") as handle:
+            handle.write(line[20:] + "\n")
+        fleetview._sweep_lifetime()
+        assert fleetview._lifetime_total == 49.0
+
+    def test_a_rewritten_or_damaged_record_starts_over(self, tmp_path, monkeypatch):
+        from claude_swap.tui import fleetview
+
+        cache = tmp_path / "cache" / "lifetime.json"
+        monkeypatch.setattr(fleetview, "_lifetime_cache_path", cache)
+        self._sweep(tmp_path, {"-a": [10, 20]}, monkeypatch)
+        path = next((tmp_path / "projects" / "-a").glob("*.jsonl"))
+        path.write_text(path.read_text().splitlines()[0] + "\n")
+        fleetview._sweep_lifetime()
+        kept = fleetview._lifetime_total
+        assert kept in (10.0, 20.0, 30.0) and kept < 35.0
+        cache.write_text("{not json")
+        fleetview._sweep_lifetime()
+        assert fleetview._lifetime_total == kept
+
+    def test_haiku_long_prompts_are_priced_apart(self, tmp_path, monkeypatch):
+        import json
+
+        from claude_swap.tui import fleetview
+
+        root = tmp_path / "projects" / "-a"
+        root.mkdir(parents=True)
+        (root / "s.jsonl").write_text("".join(
+            json.dumps({"type": "assistant", "message": {
+                "model": "claude-haiku-5-5",
+                "usage": {"cache_read_input_tokens": read, "output_tokens": 1},
+            }}) + "\n" for read in (90_000, 150_000)
+        ))
+        monkeypatch.setattr(
+            "claude_swap.paths.get_claude_config_home", lambda: tmp_path
+        )
+        fleetview._sweep_lifetime()
+        assert fleetview._lifetime_cost == pytest.approx(
+            (90_000 * 0.01 + 0.5 + 150_000 * 0.05 + 2.5) / 1e6
+        )
 
     def test_only_assistant_lines_with_usage_count(self, tmp_path, monkeypatch):
         import json
@@ -2927,7 +3066,9 @@ class TestLifetimeTokens:
         # cache read is $0.20 against Opus 5's $0.50 on 16k live requests.
         assert _model_price("claude-opus-5-5") == (4.0, 20.0, 0.2)
         assert _model_price("claude-opus-5") == (5.0, 25.0, 0.5)
-        assert _model_price("claude-sonnet-5-5") == (2.0, 10.0, 0.2)
+        assert _model_price("claude-sonnet-5-5") == (2.0, 10.0, 0.1)
+        assert _model_price("claude-opus-5-6") == (4.0, 20.0, 0.2)
+        assert _model_price("claude-fable-5-2") == (8.0, 40.0, 0.2)
         assert _model_price("claude-fable-5")[2] == pytest.approx(1.0)
 
     def test_a_path_encodes_to_its_transcript_directory(self):

@@ -313,3 +313,29 @@ class TestBudgetInvariants:
         # (which absorbs any overshoot) is considered.
         polls = poll_policy.ESCALATION_MARGIN_PCT / poll_policy.MOVEMENT_DELTA_PCT
         assert polls < 27
+
+
+class TestAwaitingAReset:
+    """Nothing announces that a person used a reset on the web."""
+
+    @staticmethod
+    def _spent(pct=99.0, left=1):
+        return {"seven_day": {"pct": pct}, "resets": {"left": left, "expires": []}}
+
+    def test_spent_with_a_reset_in_hand_keeps_the_normal_floor(self):
+        for pct in (99.0, 100.0):
+            _, interval = _plan(prev_interval_s=600.0, new_usage=self._spent(pct))
+            assert interval == poll_policy.MIN_INTERVAL_S
+
+    def test_without_a_reset_or_with_room_left_it_still_drifts_out(self):
+        for usage in (self._spent(left=0), self._spent(pct=50.0)):
+            _, interval = _plan(
+                prev_interval_s=600.0, prev_usage=usage, new_usage=usage
+            )
+            assert interval == poll_policy.CANDIDATE_MAX_INTERVAL_S
+
+    def test_a_recent_429_still_wins(self):
+        _, interval = _plan(
+            prev_interval_s=600.0, new_usage=self._spent(), recent_429=True
+        )
+        assert interval >= poll_policy.POST_429_MIN_INTERVAL_S
