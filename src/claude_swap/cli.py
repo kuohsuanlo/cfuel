@@ -335,6 +335,98 @@ def _unmap_command(argv: list[str]) -> None:
         sys.exit(130)
 
 
+def _costs_command(argv: list[str]) -> None:
+    """Handle `cfuel costs`: spend per repo and model, and clearing old logs."""
+    from claude_swap import usage_ledger
+    from claude_swap.paths import get_backup_root, get_claude_config_home
+    from claude_swap.pricing import model_label
+    from claude_swap.tui.costs import PERIODS, dollars, in_period
+
+    parser = argparse.ArgumentParser(
+        prog=f"{_prog_name()} costs",
+        description=(
+            "What your work would have cost at API list prices, per git repo "
+            "and model. Not a bill: a subscription is flat."
+        ),
+    )
+    parser.add_argument("repo", nargs="?", help="Only repos whose name contains this")
+    parser.add_argument(
+        "--period", choices=[name.replace(" ", "-") for name in PERIODS],
+        default="all-time",
+    )
+    parser.add_argument("--json", action="store_true", help="Print the rows as JSON")
+    parser.add_argument(
+        "--prune", nargs="?", type=int, const=7, metavar="DAYS",
+        help=(
+            "Delete subagent transcripts and saved tool output untouched for "
+            "DAYS (default 7), once counted. Main conversations are kept."
+        ),
+    )
+    parser.add_argument("--yes", action="store_true", help="Prune without asking")
+    args = parser.parse_args(argv)
+    if args.prune is not None and args.prune < 1:
+        parser.error("--prune needs at least 1 day")
+
+    root = get_backup_root() / "usage-log"
+    ledger = usage_ledger.UsageLedger(root)
+    tty = sys.stderr.isatty()
+
+    def progress(share: float) -> None:
+        if tty:
+            print(f"\rcounting {share:.0%} ", end="", file=sys.stderr, flush=True)
+
+    swept = ledger.sweep(usage_ledger.project_roots(), on_progress=progress)
+    if tty:
+        print("\r" + " " * 16 + "\r", end="", file=sys.stderr)
+
+    if args.prune is not None:
+        if not swept:
+            error("Error: the usage log is being updated; try again in a moment")
+            sys.exit(1)
+        projects = get_claude_config_home() / "projects"
+        found = ledger.prunable([projects], args.prune * 86400.0)
+        size = sum(size for _, size in found)
+        print(f"{len(found):,} files, {size / 1e9:.1f} GB, untouched for "
+              f"{args.prune} days. Their usage is already in {root}")
+        if not found:
+            return
+        if not args.yes and input("Delete them? [y/N] ").strip().lower() != "y":
+            print("Nothing deleted")
+            return
+        ledger.commit("usage before clearing transcripts", force=True)
+        gone = freed = 0
+        for path, size in found:
+            try:
+                path.unlink()
+            except OSError as e:
+                warning(f"kept {path}: {e.strerror}")
+                continue
+            gone, freed = gone + 1, freed + size
+        print(f"{accent('Deleted')} {gone:,} files, {freed / 1e9:.1f} GB")
+        return
+
+    ledger.commit("usage")
+    rows = in_period(usage_ledger.load_rows(root), args.period.replace("-", " "))
+    if args.repo:
+        rows = [row for row in rows if args.repo.lower() in row["repo"].lower()]
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False))
+        return
+    whole = sum(row["usd"] for row in rows)
+    print(f"{accent(dollars(whole))}  {args.period.replace('-', ' ')}, "
+          "at the API list price of each day")
+    for title, field, limit in (("Models", "model", 99), ("Repos", "repo", 30)):
+        print(f"\n{title}")
+        ranking = usage_ledger.ranked(rows, field)
+        for name, usd, *_ in ranking[:limit]:
+            label = model_label(name) if field == "model" else name
+            print(f"  {dollars(usd):>10} {usd / whole if whole else 0:>5.0%}  {label}")
+        if len(ranking) > limit:
+            rest = sum(usd for _, usd, *_ in ranking[limit:])
+            print(f"  {dollars(rest):>10} {rest / whole if whole else 0:>5.0%}  "
+                  f"+{len(ranking) - limit} more")
+
+
 def _unclaimed_command(argv: list[str]) -> None:
     """Handle `cswap unclaimed [--purge ID]` — inspect or drop a stash row.
 
@@ -991,6 +1083,9 @@ def main() -> None:
     if argv and argv[0] == "unclaimed":
         _unclaimed_command(argv[1:])
         return
+    if argv and argv[0] == "costs":
+        _costs_command(argv[1:])
+        return
     if argv and argv[0] == "alias":
         _alias_command(argv[1:])
         return
@@ -1026,6 +1121,7 @@ Commands:
   %(prog)s add                        add the current account
   %(prog)s add-token [TOKEN|-]        register a setup-token or API key
   %(prog)s relogin <num|email>        log an account back in, without switching to it
+  %(prog)s costs [repo]               spend per git repo and model
   %(prog)s remove <num|email>         remove an account
   %(prog)s disable <num|email>        hold an account out of auto-rotation
   %(prog)s enable <num|email>         return a disabled account to rotation

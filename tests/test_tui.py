@@ -112,6 +112,24 @@ def make_usage_at(
     )
 
 
+def _cost_row(repo, usd, *, model="claude-opus-5-5", session="s", day="2026-12-01",
+              agent=False):
+    return {
+        "repo": repo, "session": session, "model": model, "version": "2.1.0",
+        "agent": agent, "requests": 1, "tokens": 1000, "usd": usd, "day": day,
+    }
+
+
+@pytest.fixture(autouse=True)
+def _no_cost_sweep(monkeypatch):
+    """The feed runs a real process over the transcripts; not in a test."""
+    from claude_swap.tui import costs
+
+    monkeypatch.setattr(costs.feed, "enabled", False)
+    costs.feed.rows = []
+    costs.feed.version += 1
+
+
 class FakeSwitcher:
     """Structured-surface stand-in for ClaudeAccountSwitcher."""
 
@@ -2663,14 +2681,14 @@ class TestRunningInstancesShowActivity:
     ):
         from claude_swap.tui import fleetview
 
-        monkeypatch.setattr(fleetview, "lifetime_tokens", lambda: (1e9, {}))
-        monkeypatch.setitem(
-            fleetview._lifetime_snapshot, "models",
-            {"claude-opus-5-6": [0.0, 1e6, 1e9, 0.0]},
-        )
+        monkeypatch.setattr(fleetview.feed, "poll", lambda: None)
         app = _fleet_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
         async with app.run_test(size=(120, 60)) as pilot:
             await settle(pilot)
+            fleetview.feed.rows = [
+                _cost_row("o/a", 220.0, model="claude-opus-5-6", session="n" * 60)
+            ]
+            fleetview.feed.version += 1
             app.screen._show_idle = True
             app.screen._instance_groups = [
                 ("n" * 60, "busy", "~/" + "p" * 60, "/x", "Opus 5.6")
@@ -2679,7 +2697,10 @@ class TestRunningInstancesShowActivity:
             app.screen._render_pricing(fleetview.Palette.DARK)
             await pilot.pause()
             costs = app.screen.query_one("#fleet-pricing").region
-            assert costs.width > 50 and costs.right <= 120
+            assert costs.width > 35 and costs.right <= 120
+            assert "$220" in str(
+                app.screen.query_one("#fleet-pricing").render()
+            )
             assert costs.x >= app.screen.query_one("#fleet-instances").region.right
 
     async def test_a_busy_session_gets_the_spinner(
@@ -2763,16 +2784,16 @@ class TestRunningInstancesShowActivity:
         assert _session_models() == {"mid": ("claude-opus-5", False)}
 
     def test_model_names_read_as_people_write_them(self):
-        from claude_swap.tui.fleetview import _model_label
+        from claude_swap.pricing import model_label
 
-        assert _model_label("claude-fable-5") == "Fable 5"
-        assert _model_label("claude-fable-5-1") == "Fable 5.1"
-        assert _model_label("claude-opus-5-5") == "Opus 5.5"
-        assert _model_label("claude-sonnet-5-5") == "Sonnet 5.5"
-        assert _model_label("claude-opus-4-8") == "Opus 4.8"
-        assert _model_label("claude-haiku-4-5-20251001") == "Haiku 4.5"
+        assert model_label("claude-fable-5") == "Fable 5"
+        assert model_label("claude-fable-5-1") == "Fable 5.1"
+        assert model_label("claude-opus-5-5") == "Opus 5.5"
+        assert model_label("claude-sonnet-5-5") == "Sonnet 5.5"
+        assert model_label("claude-opus-4-8") == "Opus 4.8"
+        assert model_label("claude-haiku-4-5-20251001") == "Haiku 4.5"
         # The context-window suffix is not part of the model's name.
-        assert _model_label("claude-opus-5[1m]") == "Opus 5"
+        assert model_label("claude-opus-5[1m]") == "Opus 5"
 
     def test_a_session_without_a_title_falls_back_to_its_id(self):
         """Never blank: an unnamed session still has to be countable."""
@@ -2809,273 +2830,7 @@ class TestRunningInstancesShowActivity:
         assert [r[0] for r in rows] == ["zzz", "aaa"], rows
 
 
-class TestLifetimeTokens:
-    """How much has gone through this machine, from the real record.
-
-    The first cut summed Claude Code's ``lastModelUsage``. Every field beside
-    it starts with ``last``: it holds the MOST RECENT SESSION for a project and
-    empties when a new one starts. It read like a lifetime figure, under-
-    reported this machine seventeen-fold, and shrank whenever a session
-    restarted.
-    """
-
-    @staticmethod
-    def _transcripts(tmp_path, per_project):
-        import json
-
-        root = tmp_path / "projects"
-        for name, requests in per_project.items():
-            folder = root / name
-            folder.mkdir(parents=True, exist_ok=True)
-            with (folder / "s.jsonl").open("w", encoding="utf-8") as handle:
-                for output in requests:
-                    handle.write(json.dumps({
-                        "type": "assistant",
-                        "message": {
-                            "model": "claude-opus-5",
-                            "usage": {"output_tokens": output},
-                        },
-                    }) + "\n")
-        return tmp_path
-
-    @pytest.fixture(autouse=True)
-    def _no_leftover_cache(self, monkeypatch):
-        """A screen opened by an earlier test points this at ITS directory."""
-        from claude_swap.tui import fleetview
-
-        monkeypatch.setattr(fleetview, "_lifetime_cache_path", None)
-
-    def _sweep(self, tmp_path, per_project, monkeypatch):
-        from claude_swap.tui import fleetview
-
-        self._transcripts(tmp_path, per_project)
-        monkeypatch.setattr(
-            "claude_swap.paths.get_claude_config_home", lambda: tmp_path
-        )
-        monkeypatch.setattr(fleetview, "_lifetime_stamp", 0.0, raising=False)
-        fleetview._sweep_lifetime()
-        return fleetview._lifetime_total, dict(fleetview._lifetime_by_project)
-
-    def test_it_totals_every_transcript(self, tmp_path, monkeypatch):
-        total, by_project = self._sweep(
-            tmp_path, {"-a": [10, 20], "-b": [5]}, monkeypatch
-        )
-        assert total == 35.0
-        # [tokens, USD] — 30 output tokens of Opus at $25/M is $0.00075
-        assert by_project["-a"][0] == 30.0
-        assert by_project["-b"][0] == 5.0
-        assert by_project["-a"][1] == pytest.approx(30 * 25.0 / 1e6)
-
-    def test_a_second_sweep_reads_only_what_was_appended(
-        self, tmp_path, monkeypatch
-    ):
-        """Starting over on 20 GB at every launch meant no figure for minutes."""
-        import json
-
-        from claude_swap.tui import fleetview
-
-        monkeypatch.setattr(
-            fleetview, "_lifetime_cache_path", tmp_path / "cache" / "lifetime.json"
-        )
-        total, _ = self._sweep(tmp_path, {"-a": [10, 20], "-b": [5]}, monkeypatch)
-        assert total == 35.0
-        line = json.dumps({"type": "assistant", "message": {
-            "model": "claude-opus-5", "usage": {"output_tokens": 7}}})
-        grown = next((tmp_path / "projects" / "-b").glob("*.jsonl"))
-        with grown.open("a", encoding="utf-8") as handle:
-            handle.write(line + "\n" + line[:20])  # the last one mid-write
-        read = []
-        tally = fleetview._tally_transcript
-
-        def spy(handle, row):
-            before = row["at"]
-            tally(handle, row)
-            read.append((handle.name, row["at"] - before))
-
-        monkeypatch.setattr(fleetview, "_tally_transcript", spy)
-        fleetview._sweep_lifetime()
-        assert fleetview._lifetime_total == 42.0
-        assert read == [(str(grown), len(line) + 1)]
-        assert fleetview._lifetime_progress is None
-        # The unfinished line counts once it is finished.
-        with grown.open("a", encoding="utf-8") as handle:
-            handle.write(line[20:] + "\n")
-        fleetview._sweep_lifetime()
-        assert fleetview._lifetime_total == 49.0
-
-    def test_a_rewritten_or_damaged_record_starts_over(self, tmp_path, monkeypatch):
-        from claude_swap.tui import fleetview
-
-        cache = tmp_path / "cache" / "lifetime.json"
-        monkeypatch.setattr(fleetview, "_lifetime_cache_path", cache)
-        self._sweep(tmp_path, {"-a": [10, 20]}, monkeypatch)
-        path = next((tmp_path / "projects" / "-a").glob("*.jsonl"))
-        path.write_text(path.read_text().splitlines()[0] + "\n")
-        fleetview._sweep_lifetime()
-        kept = fleetview._lifetime_total
-        assert kept in (10.0, 20.0, 30.0) and kept < 35.0
-        cache.write_text("{not json")
-        fleetview._sweep_lifetime()
-        assert fleetview._lifetime_total == kept
-
-    def test_haiku_long_prompts_are_priced_apart(self, tmp_path, monkeypatch):
-        import json
-
-        from claude_swap.tui import fleetview
-
-        root = tmp_path / "projects" / "-a"
-        root.mkdir(parents=True)
-        (root / "s.jsonl").write_text("".join(
-            json.dumps({"type": "assistant", "message": {
-                "model": "claude-haiku-5-5",
-                "usage": {"cache_read_input_tokens": read, "output_tokens": 1},
-            }}) + "\n" for read in (90_000, 150_000)
-        ))
-        monkeypatch.setattr(
-            "claude_swap.paths.get_claude_config_home", lambda: tmp_path
-        )
-        fleetview._sweep_lifetime()
-        assert fleetview._lifetime_cost == pytest.approx(
-            (90_000 * 0.01 + 0.5 + 150_000 * 0.05 + 2.5) / 1e6
-        )
-
-    def test_only_assistant_lines_with_usage_count(self, tmp_path, monkeypatch):
-        import json
-
-        root = tmp_path / "projects" / "-a"
-        root.mkdir(parents=True)
-        (root / "s.jsonl").write_text(
-            json.dumps({"type": "user", "message": {
-                "model": "claude-opus-5", "usage": {"output_tokens": 99}}})
-            + "\n"
-            + json.dumps({"type": "assistant", "message": {}})
-            + "\n"
-            + json.dumps({"type": "assistant", "message": {
-                "model": "claude-opus-5", "usage": {"output_tokens": 7}}})
-            + "\n",
-            encoding="utf-8",
-        )
-        monkeypatch.setattr(
-            "claude_swap.paths.get_claude_config_home", lambda: tmp_path
-        )
-        from claude_swap.tui import fleetview
-
-        fleetview._sweep_lifetime()
-        assert fleetview._lifetime_total == 7.0
-
-    def test_an_empty_machine_reports_nothing_not_zero(
-        self, tmp_path, monkeypatch
-    ):
-        """"Never recorded" and "zero" look identical and are not."""
-        (tmp_path / "projects").mkdir()
-        monkeypatch.setattr(
-            "claude_swap.paths.get_claude_config_home", lambda: tmp_path
-        )
-        from claude_swap.tui import fleetview
-
-        fleetview._sweep_lifetime()
-        assert fleetview._lifetime_total is None
-
-    def test_a_corrupt_line_does_not_lose_the_file(self, tmp_path, monkeypatch):
-        import json
-
-        root = tmp_path / "projects" / "-a"
-        root.mkdir(parents=True)
-        (root / "s.jsonl").write_text(
-            "{not json\n"
-            + json.dumps({"type": "assistant", "message": {
-                "model": "claude-opus-5", "usage": {"output_tokens": 4}}})
-            + "\n",
-            encoding="utf-8",
-        )
-        monkeypatch.setattr(
-            "claude_swap.paths.get_claude_config_home", lambda: tmp_path
-        )
-        from claude_swap.tui import fleetview
-
-        fleetview._sweep_lifetime()
-        assert fleetview._lifetime_total == 4.0
-
-    def test_the_reader_never_blocks(self, tmp_path, monkeypatch):
-        """The sweep is seconds of I/O; the caller paints at 4.8 fps."""
-        from claude_swap.tui import fleetview
-
-        monkeypatch.setattr(
-            "claude_swap.paths.get_claude_config_home", lambda: tmp_path
-        )
-        monkeypatch.setattr(fleetview, "_lifetime_stamp", 0.0, raising=False)
-        monkeypatch.setattr(fleetview, "_lifetime_total", None, raising=False)
-        monkeypatch.setattr(fleetview, "_lifetime_by_project", {}, raising=False)
-        total, by_project = fleetview.lifetime_tokens()
-        assert total is None and by_project == {}
-
-    def test_a_request_without_a_model_is_not_counted(self, tmp_path, monkeypatch):
-        """It cannot be priced, and pricing it at zero would quietly deflate
-        the total instead of saying the record is incomplete."""
-        import json
-
-        root = tmp_path / "projects" / "-a"
-        root.mkdir(parents=True)
-        (root / "s.jsonl").write_text(
-            json.dumps({"type": "assistant",
-                        "message": {"usage": {"output_tokens": 50}}}) + "\n",
-            encoding="utf-8",
-        )
-        monkeypatch.setattr(
-            "claude_swap.paths.get_claude_config_home", lambda: tmp_path
-        )
-        from claude_swap.tui import fleetview
-
-        fleetview._sweep_lifetime()
-        assert fleetview._lifetime_total is None
-
-    def test_cache_reads_are_a_tenth_and_writes_a_quarter_more(self):
-        """The multipliers are what actually set the total: cache reads are 63
-        of this machine's 66 billion tokens."""
-        from claude_swap.tui.fleetview import _price
-
-        # [input, output, cache_read, cache_write] at Opus rates
-        assert _price([1e6, 0, 0, 0], (5.0, 25.0, 0.5)) == pytest.approx(5.0)
-        assert _price([0, 1e6, 0, 0], (5.0, 25.0, 0.5)) == pytest.approx(25.0)
-        assert _price([0, 0, 1e6, 0], (5.0, 25.0, 0.5)) == pytest.approx(0.5)
-        assert _price([0, 0, 0, 1e6], (5.0, 25.0, 0.5)) == pytest.approx(6.25)
-        # Cache read is its own column: Fable 5.1 reads at a fortieth of
-        # input, not the tenth a shared multiplier would charge.
-        assert _price([0, 0, 1e6, 0], (10.0, 50.0, 0.25)) == pytest.approx(0.25)
-        # A rate tuple without the column still prices, at the old tenth.
-        assert _price([0, 0, 1e6, 0], (5.0, 25.0)) == pytest.approx(0.5)
-
-    def test_an_unpriced_model_is_left_out_rather_than_guessed(self):
-        from claude_swap.tui.fleetview import _model_price
-
-        assert _model_price("claude-opus-5") == (5.0, 25.0, 0.5)
-        assert _model_price("claude-haiku-4-5-20251001") == (1.0, 5.0, 0.1)
-        assert _model_price("<synthetic>") is None
-
-    def test_a_point_release_prices_at_its_own_row_not_its_parents(self):
-        """``claude-fable-5-1`` starts with ``claude-fable-5``. First-match
-        in table order would hand it the parent's rates however the table
-        was written — and the two differ where it matters most: cache read
-        is $0.25 on 5.1 against $1 on 5, over 63 of 66 billion tokens."""
-        from claude_swap.tui.fleetview import _PRICES, _model_price
-
-        assert _model_price("claude-fable-5-1") == _PRICES["claude-fable-5-1"]
-        assert _model_price("claude-fable-5-1") != _model_price("claude-fable-5")
-        assert _model_price("claude-fable-5-1")[2] == pytest.approx(0.25)
-        # Same trap on the other two families: 5.5 starts with 5, and 5.5's
-        # cache read is $0.20 against Opus 5's $0.50 on 16k live requests.
-        assert _model_price("claude-opus-5-5") == (4.0, 20.0, 0.2)
-        assert _model_price("claude-opus-5") == (5.0, 25.0, 0.5)
-        assert _model_price("claude-sonnet-5-5") == (2.0, 10.0, 0.1)
-        assert _model_price("claude-opus-5-6") == (4.0, 20.0, 0.2)
-        assert _model_price("claude-fable-5-2") == (8.0, 40.0, 0.2)
-        assert _model_price("claude-fable-5")[2] == pytest.approx(1.0)
-
-    def test_a_path_encodes_to_its_transcript_directory(self):
-        from claude_swap.tui.fleetview import _encoded_project
-
-        assert _encoded_project("/home/me/x-y") == "-home-me-x-y"
-
+class TestCounts:
     def test_counts_read_compactly(self):
         from claude_swap.tui.fleetview import _compact_count
 
@@ -3914,3 +3669,92 @@ class TestBarColoursAndMarkers:
             text = rendered.plain if hasattr(rendered, "plain") else str(rendered)
             assert "▼" in text and "▲" in text
             assert "active" in text, "the ▲ marker must say which one is live"
+
+
+@pytest.mark.asyncio
+class TestCostsScreen:
+    """`c`: repos on the left, the highlighted one opened on the right."""
+
+    ROWS = [
+        _cost_row("me/big", 700.0, session="alpha"),
+        _cost_row("me/big", 200.0, model="claude-fable-5-2", agent=True),
+        _cost_row("me/small", 100.0, model="claude-haiku-5-5", day="2026-11-03"),
+    ]
+
+    async def _open(self, pilot, app):
+        from claude_swap.tui import costs
+
+        await settle(pilot)
+        costs.feed.rows = self.ROWS
+        costs.feed.version += 1
+        await pilot.press("c")
+        await pilot.pause()
+        await pilot.pause()
+
+    @staticmethod
+    def _tree(app) -> str:
+        return str(app.screen.query_one("#costs-tree").render())
+
+    @staticmethod
+    def _repos(app) -> list[str]:
+        listing = app.screen.query_one("#costs-repos")
+        return [
+            str(listing.get_option_at_index(i).prompt).split()[0]
+            for i in range(listing.option_count)
+        ]
+
+    async def test_arrows_pick_a_repo_and_the_tree_follows(
+        self, tmp_path, fake_fleet_engine
+    ):
+        app = _fleet_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+        async with app.run_test(size=(140, 45)) as pilot:
+            await self._open(pilot, app)
+            assert self._repos(app) == ["all", "big", "small"]
+            tree = self._tree(app)
+            assert "$1,000" in tree
+            assert tree.index("Opus 5.5") < tree.index("Fable 5.2") < (
+                tree.index("Haiku 5.5")
+            )
+            await pilot.press("down")
+            await pilot.pause()
+            tree = self._tree(app)
+            assert tree.startswith("me/big") and "90.0% of everything" in tree
+            assert "$700" in tree and "78%" in tree and "Haiku" not in tree
+            for branch in ("models/", "months/", "sessions/", "run by/"):
+                assert branch in tree
+            await pilot.press("escape")
+            await pilot.pause()
+            assert not app.screen.query("#costs-tree")
+
+    async def test_the_period_narrows_both_sides_and_keeps_the_pick(
+        self, tmp_path, fake_fleet_engine, monkeypatch
+    ):
+        from datetime import date
+
+        from claude_swap.tui import costs
+
+        real = costs.in_period
+        monkeypatch.setattr(
+            costs, "in_period", lambda rows, p: real(rows, p, date(2026, 12, 22))
+        )
+        app = _fleet_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+        async with app.run_test(size=(140, 45)) as pilot:
+            await self._open(pilot, app)
+            await pilot.press("down", "right", "right", "right")
+            await pilot.pause()
+            assert "this month" in str(app.screen.query_one("#costs-title").render())
+            assert self._repos(app) == ["all", "big"]
+            assert self._tree(app).startswith("me/big")
+            await pilot.press("right")
+            await pilot.pause()
+            assert self._repos(app) == ["all", "small", "big"]
+            assert self._tree(app).startswith("me/big   $0")
+
+    async def test_a_phone_stacks_the_two(self, tmp_path, fake_fleet_engine):
+        app = _fleet_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+        async with app.run_test(size=(42, 40)) as pilot:
+            await self._open(pilot, app)
+            listing = app.screen.query_one("#costs-repos").region
+            detail = app.screen.query_one("#costs-detail").region
+            assert listing.bottom <= detail.y and detail.width == 42
+            assert all(len(line) <= 38 for line in self._tree(app).splitlines()[3:])

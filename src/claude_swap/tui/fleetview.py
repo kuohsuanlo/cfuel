@@ -19,11 +19,8 @@ would be a trap, since the engine keeps running from settings.json afterwards.
 
 from __future__ import annotations
 
-import os
-import threading
 import time
 from dataclasses import replace
-from pathlib import Path
 from datetime import datetime
 from typing import TYPE_CHECKING
 
@@ -34,11 +31,12 @@ from textual.containers import Horizontal, Vertical
 from textual.screen import Screen
 from textual.widgets import Footer, Static
 
-from claude_swap import brief, fleet, oauth, reset_plan
+from claude_swap import brief, fleet, oauth, reset_plan, usage_ledger
 from claude_swap.autoswitch import AutoSwitchEngine, AutoSwitchEvent, pct_label
 from claude_swap import burn as burn_mod
 from claude_swap.burn import BurnTracker, TranscriptBurnSensor
 from claude_swap.models import AccountsSnapshot
+from claude_swap.pricing import PRICE_DATE, model_label
 from claude_swap.settings import (
     SETTING_SPECS,
     load_settings,
@@ -47,6 +45,7 @@ from claude_swap.settings import (
 )
 from claude_swap.sky import SkyWatcher
 from claude_swap.tui import data, pets
+from claude_swap.tui.costs import CostsScreen, dollars, feed
 from claude_swap.tui.skyview import SKY_H, SKY_SLOWDOWN, scene_rows
 from claude_swap.tui.sprite import render as render_sprite
 from claude_swap.tui.theme import Palette
@@ -116,303 +115,6 @@ _SPINNER = ("✻", "✽", "✳", "✢", "·", "✢", "✳", "✽")
 #: because the question is "is something happening now", not "has this project
 #: been used lately" — the same distinction that made the gating window wrong.
 _INSTANCE_ACTIVE_WINDOW_S = 90.0
-
-
-#: A first transcript sweep is tens of GB and minutes, so it runs on a thread
-#: and remembers how far into each file it read. Later ones, in this process or
-#: the next, read only what was appended.
-_LIFETIME_TTL_S = 60.0
-#: How often a sweep in progress publishes and saves what it has so far.
-_LIFETIME_SAVE_S = 10.0
-#: Set by the screen; without it nothing is kept on disk.
-_lifetime_cache_path: Path | None = None
-#: Share of the bytes a first sweep has covered; ``None`` once it is complete.
-_lifetime_progress: float | None = None
-_lifetime_lock = threading.Lock()
-_lifetime_total: float | None = None
-_lifetime_by_project: dict[str, list[float]] = {}
-_lifetime_by_model: dict[str, list[float]] = {}
-_lifetime_cost = 0.0
-_lifetime_snapshot: dict = {"cost": 0.0, "models": {}, "progress": None}
-_lifetime_stamp = 0.0
-_lifetime_thread: threading.Thread | None = None
-
-#: The token fields a request reports. Summed flat, not cost-weighted: this is
-#: "how much has gone through", where the weighting the burst guard uses would
-#: silently answer a different question.
-#: ORDER IS LOAD-BEARING — `_price` unpacks positionally, and the two cache
-#: fields are priced differently by an order of magnitude.
-_USAGE_FIELDS = (
-    "input_tokens",
-    "output_tokens",
-    "cache_read_input_tokens",
-    "cache_creation_input_tokens",
-)
-
-
-def _encoded_project(path: str) -> str:
-    """A project path as Claude Code names its transcript directory.
-
-    Always in this direction: a path encodes to exactly one name, while
-    decoding is ambiguous the moment a directory contains a dash.
-    """
-    return path.replace("/", "-")
-
-
-#: USD per million tokens: input, output, cache read. Stamped with the date it
-#: was taken because prices change and a figure derived from a stale table is
-#: only honest while it says which table it used. Source: the platform pricing
-#: page, re-read on that date.
-#:
-#: CACHE READ IS A COLUMN, NOT A MULTIPLIER. It was a tenth of input on every
-#: model until Fable 5.1 and Mythos 5.1 priced it at a fortieth — and cache
-#: reads are 63 of this machine's 66 billion tokens, so a shared 0.1× would
-#: overstate a 5.1 row four-fold. The official table lists it per model; so
-#: does this one.
-PRICE_DATE = "2026-12-22"
-#: Haiku 5.5 charges five times as much for a whole request once its prompt
-#: passes 100k tokens, so those requests are tallied as a model of their own.
-_LONG_PROMPT_TOKENS = 100_000
-_LONG_PROMPT_MODEL = "claude-haiku-5-5"
-_LONG_PROMPT_SUFFIX = " >100k"
-_PRICES = {
-    "claude-fable-5-2": (8.0, 40.0, 0.2),
-    "claude-mythos-5-2": (8.0, 40.0, 0.2),
-    "claude-fable-5-1": (10.0, 50.0, 0.25),
-    "claude-mythos-5-1": (10.0, 50.0, 0.25),
-    "claude-fable-5": (10.0, 50.0, 1.0),
-    "claude-mythos-5": (10.0, 50.0, 1.0),
-    "claude-opus-5-6": (4.0, 20.0, 0.2),
-    "claude-opus-5-5": (4.0, 20.0, 0.2),
-    "claude-opus-5": (5.0, 25.0, 0.5),
-    "claude-opus-4-8": (5.0, 25.0, 0.5),
-    "claude-opus-4-7": (5.0, 25.0, 0.5),
-    "claude-opus-4-6": (5.0, 25.0, 0.5),
-    "claude-opus-4-5": (5.0, 25.0, 0.5),
-    "claude-sonnet-5-6": (2.0, 10.0, 0.1),
-    "claude-sonnet-5-5": (2.0, 10.0, 0.1),
-    "claude-sonnet-5": (2.0, 10.0, 0.2),
-    "claude-sonnet-4-6": (3.0, 15.0, 0.3),
-    "claude-sonnet-4-5": (3.0, 15.0, 0.3),
-    "claude-haiku-5-5 >100k": (0.5, 2.5, 0.05),
-    "claude-haiku-5-5": (0.1, 0.5, 0.01),
-    "claude-haiku-4-5": (1.0, 5.0, 0.1),
-}
-#: Cache writes cost a premium over input on every model. Cache reads are per
-#: model (see the table); this multiplier is only the fallback for a rate
-#: tuple that predates the column.
-_CACHE_WRITE_MULT = 1.25
-_CACHE_READ_MULT = 0.10
-
-
-def _model_price(model: str) -> tuple[float, ...] | None:
-    """Rates for a transcript's model id, or None if it is not a priced model.
-
-    LONGEST prefix match: a transcript records ``claude-haiku-4-5-20251001``
-    where the table is keyed by family, so a prefix is the join — but
-    ``claude-fable-5-1`` also starts with ``claude-fable-5``, and first-match
-    in table order would price a point release at its parent's row no matter
-    what the table said. ``<synthetic>`` entries match nothing and are left
-    out of the total rather than priced at zero.
-    """
-    best = None
-    for name in _PRICES:
-        if model.startswith(name) and (best is None or len(name) > len(best)):
-            best = name
-    return _PRICES[best] if best else None
-
-
-def _load_lifetime_cache() -> dict[str, dict]:
-    """``path -> {"at": bytes read, "models": {model: counts}}`` from disk."""
-    import json
-
-    if _lifetime_cache_path is None:
-        return {}
-    try:
-        data = json.loads(_lifetime_cache_path.read_text(encoding="utf-8"))
-        files = data["files"] if data["version"] == 1 else {}
-        return {
-            path: row for path, row in files.items()
-            if isinstance(row["at"], int) and all(
-                len(counts) == len(_USAGE_FIELDS)
-                for counts in row["models"].values()
-            )
-        }
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return {}
-
-
-def _save_lifetime_cache(files: dict[str, dict]) -> None:
-    import json
-
-    if _lifetime_cache_path is None:
-        return
-    try:
-        _lifetime_cache_path.parent.mkdir(parents=True, exist_ok=True)
-        scratch = _lifetime_cache_path.with_suffix(f".{os.getpid()}.tmp")
-        scratch.write_text(
-            json.dumps({"version": 1, "files": files}), encoding="utf-8"
-        )
-        os.replace(scratch, _lifetime_cache_path)
-    except OSError:
-        pass  # costs the next launch a re-read, nothing else
-
-
-def _tally_transcript(handle, row: dict) -> None:
-    """Add the complete lines after ``row["at"]`` to its per-model counts."""
-    import json
-
-    handle.seek(row["at"])
-    for raw in handle:
-        if not raw.endswith(b"\n"):
-            break  # still being written; next time starts from here
-        row["at"] += len(raw)
-        if b'"usage"' not in raw:
-            continue
-        try:
-            record = json.loads(raw)
-        except (ValueError, UnicodeDecodeError):
-            continue
-        if not isinstance(record, dict) or record.get("type") != "assistant":
-            continue
-        message = record.get("message") or {}
-        usage = message.get("usage") or {}
-        model = message.get("model")
-        if not isinstance(usage, dict) or not isinstance(model, str):
-            continue
-        counts = [float(usage.get(field) or 0.0) for field in _USAGE_FIELDS]
-        if not sum(counts):
-            continue
-        if model.startswith(_LONG_PROMPT_MODEL) and (
-            sum(counts) - counts[1] > _LONG_PROMPT_TOKENS
-        ):
-            model = _LONG_PROMPT_MODEL + _LONG_PROMPT_SUFFIX
-        bucket = row["models"].setdefault(model, [0.0] * len(counts))
-        for index, value in enumerate(counts):
-            bucket[index] += value
-
-
-def _publish_lifetime(files: dict[str, dict], progress: float | None) -> None:
-    global _lifetime_total, _lifetime_by_project, _lifetime_by_model
-    global _lifetime_cost, _lifetime_progress
-
-    by_project: dict[str, list[float]] = {}
-    by_model: dict[str, list[float]] = {}
-    for path, row in files.items():
-        project = by_project.setdefault(Path(path).parent.name, [0.0, 0.0])
-        for model, counts in row["models"].items():
-            rates = _model_price(model)
-            project[0] += sum(counts)
-            project[1] += _price(counts, rates) if rates else 0.0
-            bucket = by_model.setdefault(model, [0.0] * len(counts))
-            for index, value in enumerate(counts):
-                bucket[index] += value
-    by_project = {name: row for name, row in by_project.items() if row[0]}
-    with _lifetime_lock:
-        _lifetime_total = sum(row[0] for row in by_project.values()) or None
-        _lifetime_by_project = by_project
-        _lifetime_by_model = by_model
-        _lifetime_cost = sum(row[1] for row in by_project.values())
-        _lifetime_progress = progress
-
-
-def _sweep_lifetime() -> None:
-    """Total every transcript on the machine. Runs on a background thread."""
-    global _lifetime_stamp
-
-    from claude_swap.paths import get_claude_config_home
-
-    # A transcript that is gone keeps its row: it was spent all the same.
-    files = _load_lifetime_cache()
-    sizes: dict[str, int] = {}
-    try:
-        for path in (get_claude_config_home() / "projects").glob("*/*.jsonl"):
-            try:
-                sizes[str(path)] = path.stat().st_size
-            except OSError:
-                continue
-    except OSError:
-        pass
-    for path, size in sizes.items():
-        if size < files.get(path, {"at": 0})["at"]:
-            del files[path]  # rewritten shorter: the offset means nothing now
-    whole = sum(sizes.values()) or 1
-    first = sum(row["at"] for path, row in files.items() if path in sizes)
-    # Only a real backlog is worth a percentage; an append is over in a blink.
-    backlog = whole - first > 0.02 * whole
-
-    def progress() -> float | None:
-        read = sum(row["at"] for path, row in files.items() if path in sizes)
-        return min(1.0, read / whole) if backlog else None
-
-    if files:
-        _publish_lifetime(files, progress())
-    saved = time.time()
-    # Smallest first, so most projects have a figure within seconds.
-    for path in sorted(sizes, key=lambda name: sizes[name]):
-        row = files.setdefault(path, {"at": 0, "models": {}})
-        if sizes[path] <= row["at"]:
-            continue
-        try:
-            with open(path, "rb") as handle:
-                _tally_transcript(handle, row)
-        except OSError:
-            continue
-        if time.time() - saved >= _LIFETIME_SAVE_S:
-            _publish_lifetime(files, progress())
-            _save_lifetime_cache(files)
-            saved = time.time()
-    _publish_lifetime(files, None)
-    _save_lifetime_cache(files)
-    with _lifetime_lock:
-        _lifetime_stamp = time.time()
-
-
-def _price(counts: list[float], rates: tuple[float, ...]) -> float:
-    """USD for one request's four token counts, in `_USAGE_FIELDS` order.
-
-    ``rates`` is ``(input, output, cache read)`` per million; a two-tuple
-    falls back to the historical tenth-of-input read rate.
-    """
-    inp, out, cache_read, cache_write = counts
-    rate_in, rate_out = rates[0], rates[1]
-    rate_read = rates[2] if len(rates) > 2 else rate_in * _CACHE_READ_MULT
-    return (
-        inp * rate_in
-        + out * rate_out
-        + cache_write * rate_in * _CACHE_WRITE_MULT
-        + cache_read * rate_read
-    ) / 1_000_000.0
-
-
-def lifetime_tokens() -> tuple[float | None, dict[str, list[float]]]:
-    """``(total tokens, per encoded project -> [tokens, USD])`` for this machine.
-
-    TOKENS ARE MEASURED, DOLLARS ARE DERIVED. Claude Code's own per-project
-    tally is `lastModelUsage`, and every field beside it starts with `last`:
-    it holds the MOST RECENT SESSION and empties when a new one starts.
-    Summing it read like a lifetime figure while under-reporting this machine
-    seventeen-fold. The transcripts are the real record and reach back to the
-    first session; the price table they are costed against is dated on screen,
-    because a figure from a stale table is honest only while it says so.
-
-    Never blocks: the sweep is seconds of I/O over gigabytes, so it runs on a
-    thread and this returns whatever is known, refreshing when stale.
-    """
-    global _lifetime_thread
-    with _lifetime_lock:
-        total = _lifetime_total
-        by_project = dict(_lifetime_by_project)
-        stamp = _lifetime_stamp
-        _lifetime_snapshot["cost"] = _lifetime_cost
-        _lifetime_snapshot["models"] = dict(_lifetime_by_model)
-        _lifetime_snapshot["progress"] = _lifetime_progress
-    if time.time() - stamp >= _LIFETIME_TTL_S and (
-        _lifetime_thread is None or not _lifetime_thread.is_alive()
-    ):
-        _lifetime_thread = threading.Thread(target=_sweep_lifetime, daemon=True)
-        _lifetime_thread.start()
-    return total, by_project
 
 
 def _compact_count(value: float) -> str:
@@ -508,19 +210,6 @@ def _parse_stamp(value: object) -> float | None:
         return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
     except ValueError:
         return None
-
-
-def _model_label(model: str) -> str:
-    """``claude-fable-5`` -> ``Fable 5``. The name a person uses."""
-    stem = model.split("[", 1)[0].removeprefix("claude-")
-    parts = [p for p in stem.split("-") if not p.isdigit() or len(p) < 5]
-    if not parts:
-        return model
-    family = parts[0].capitalize()
-    version = ".".join(parts[1:3]) if len(parts) > 2 else (
-        parts[1] if len(parts) > 1 else ""
-    )
-    return f"{family} {version}".strip()
 
 
 def _session_titles() -> dict[str, str]:
@@ -623,6 +312,7 @@ class FleetScreen(Screen):
         Binding("enter", "confirm", "Confirm"),
         Binding("r", "apply_recommended", "Use suggested"),
         Binding("f", "refresh_usage", "Fetch now"),
+        Binding("c", "costs", "Costs"),
         Binding("i", "toggle_idle", "Show idle"),
         Binding("h", "toggle_status", "Hide log"),
         Binding("m", "toggle_usage", "Hide usage"),
@@ -663,6 +353,8 @@ class FleetScreen(Screen):
         # Idle sessions are a count until asked for: two dozen of them pushed
         # the ones actually spending quota, and the costs, out of sight.
         self._show_idle = False
+        # (feed version, cost by session, cost by model), re-added on change.
+        self._spend: tuple[int, dict, list] = (-1, {}, [])
         # Columns the account list occupies, so the pet knows what is left.
         self._list_width = 0
         self._pet_layout: tuple[bool, int] | None = None
@@ -714,10 +406,7 @@ class FleetScreen(Screen):
             cache_path=self.app.switcher.backup_dir / "sky.json",
             location=getattr(self._settings, "location", None),
         )
-        global _lifetime_cache_path
-        _lifetime_cache_path = (
-            self.app.switcher.backup_dir / "cache" / "lifetime.json"
-        )
+        feed.open(self.app.switcher.backup_dir / "usage-log")
         self._apply_width()
         self.watch(self.app, "snapshot", self._on_snapshot)
         self.watch(self.app, "theme", self._on_theme_change)
@@ -1114,6 +803,10 @@ class FleetScreen(Screen):
         """Fetch every account now, e.g. right after using a reset."""
         self._log_note("fetching usage…")
         self._refresh_usage(_KEY_REFRESH_AGE_S)
+
+    def action_costs(self) -> None:
+        """Every repo's spend, and what the highlighted one is made of."""
+        self.app.push_screen(CostsScreen())
 
     def action_toggle_idle(self) -> None:
         self._show_idle = not self._show_idle
@@ -1786,7 +1479,7 @@ class FleetScreen(Screen):
             return None
         return next((a.number for a in snapshot.accounts if a.is_active), None)
 
-    def _model_label(self) -> str | None:
+    def model_label(self) -> str | None:
         """The per-model window's own name (``Fable``), read from the data."""
         snapshot = self.app.snapshot
         if snapshot is None:
@@ -1884,7 +1577,7 @@ class FleetScreen(Screen):
         into next. ``▲`` names it underneath.
         """
         rows: list[tuple[str, list[fleet.FleetSegment]]] = []
-        model = self._model_label()
+        model = self.model_label()
         for title, window in _BAR_ROWS:
             label = window or model
             if label is None:
@@ -2701,7 +2394,7 @@ class FleetScreen(Screen):
                     str(getattr(session, "status", "") or ""),
                     abbreviate_path(str(session.cwd)),
                     str(session.cwd),
-                    f"{_model_label(model)}\x00{'1' if live else ''}" if model else "",
+                    f"{model_label(model)}\x00{'1' if live else ''}" if model else "",
                 )
             )
         # Working first, then by name: the row that explains a pinned model
@@ -2709,51 +2402,54 @@ class FleetScreen(Screen):
         rows.sort(key=lambda row: (row[1] != "busy", row[0].lower()))
         return rows
 
+    def _spending(self) -> tuple[dict[str, tuple], list[tuple]]:
+        """``(session -> (USD, tokens), models dearest first)`` from the log."""
+        feed.poll()
+        if self._spend[0] != feed.version:
+            version, rows = feed.version, feed.rows
+            self._spend = (
+                version,
+                {name: (usd, tokens) for name, usd, tokens, _ in
+                 usage_ledger.ranked(rows, "session")},
+                usage_ledger.ranked(rows, "model"),
+            )
+        return self._spend[1], self._spend[2]
+
     def _render_pricing(self, palette: Palette) -> None:
-        """What the same work would have cost per model, at a dated table.
+        """What the same work would have cost per model, dearest first.
 
         Beside the sessions rather than under them: it answers a different
         question — not "who is running" but "where did it all go".
 
         NOT A BILL. On a subscription the invoice is flat; this is the
         pay-as-you-go equivalent, which is the only sense in which squeezing a
-        plan has a number. CACHE READS DOMINATE IT — 63 of 66 billion tokens
-        on this machine — so the column beside the cost is the one that
-        explains it, not the headline input rate.
+        plan has a number.
         """
         try:
             target = self.query_one("#fleet-pricing", Static)
         except Exception:
             return
-        models = _lifetime_snapshot.get("models") or {}
-        priced = [
-            (name, counts, _model_price(name)) for name, counts in models.items()
-        ]
-        priced = [row for row in priced if row[2] is not None]
-        if self._narrow or not self._show_usage or not priced:
+        models = self._spending()[1] if self._show_usage else []
+        if self._narrow or not models:
             target.update(Text(""))
             return
-        priced.sort(key=lambda row: -_price(row[1], row[2]))
         text = Text(no_wrap=True, overflow="ellipsis")
         text.append("API pricing", style=f"bold {palette.foreground}")
         text.append(f"  rates {PRICE_DATE}", style=palette.track)
-        progress = _lifetime_snapshot.get("progress")
-        if progress is not None:
-            text.append(f"  counting {progress:.0%}", style=palette.sev_warn)
-        width = max(len(name) for name, _c, _r in priced)
-        total = 0.0
-        for name, counts, rates in priced:
-            cost = _price(counts, rates)
-            total += cost
-            _inp, out, cache_read, _cache_write = counts
-            text.append("\n  ")
-            text.append(f"{name:<{width}}", style=palette.muted)
-            text.append(f"  out {_compact_count(out):>7}", style=palette.track)
-            text.append(f"  cache {_compact_count(cache_read):>7}", style=palette.track)
-            text.append(f"  ${cost:>9,.0f}", style=palette.foreground)
-        text.append("\n  ")
-        text.append(" " * (width + 26), style=palette.track)
-        text.append(f"  ${total:>9,.0f}", style=f"bold {palette.sev_ok}")
+        if feed.progress is not None:
+            text.append(f"  counting {feed.progress:.0%}", style=palette.sev_warn)
+        whole = sum(usd for _, usd, *_ in models)
+        width = max(len(model_label(name)) for name, *_ in models)
+        for name, usd, tokens, _requests in models:
+            text.append(f"\n  {model_label(name):<{width}}", style=palette.muted)
+            text.append(f"  {_compact_count(tokens):>7}", style=palette.track)
+            text.append(f"  {dollars(usd):>9}", style=palette.foreground)
+            text.append(
+                f"  {usd / whole if whole else 0:>4.0%}", style=palette.track
+            )
+        text.append("\n  " + " " * (width + 9))
+        text.append(f"  {dollars(whole):>9}", style=f"bold {palette.sev_ok}")
+        text.append("  c: by repo", style=palette.track)
         target.update(text)
 
     def _render_instances(self, palette: Palette) -> None:
@@ -2772,16 +2468,17 @@ class FleetScreen(Screen):
         busy = [row for row in rows if row[1] == "busy"]
         hidden = 0 if self._show_idle else len(rows) - len(busy)
         rows = busy if hidden else rows
-        total, by_project = lifetime_tokens() if self._show_usage else (None, {})
-        if total is not None:
+        spent, models = self._spending() if self._show_usage else ({}, [])
+        if models:
+            tokens = sum(count for _, _, count, _ in models)
             text.append("    all time  ", style=palette.track)
-            text.append(f"{_compact_count(total)} tokens", style=palette.muted)
-            cost = _lifetime_snapshot.get("cost") or 0.0
-            if cost:
-                text.append("  ·  ", style=palette.track)
-                text.append(f"${cost:,.0f}", style=palette.sev_ok)
+            text.append(f"{_compact_count(tokens)} tokens", style=palette.muted)
+            text.append("  ·  ", style=palette.track)
+            text.append(
+                dollars(sum(usd for _, usd, *_ in models)), style=palette.sev_ok
+            )
         width = max((len(name) for name, *_rest in rows), default=0)
-        for name, status, project, real, model_field in rows:
+        for name, status, project, _real, model_field in rows:
             model, _, live = model_field.partition("\x00")
             working = status == "busy"
             text.append("\n  ")
@@ -2810,16 +2507,8 @@ class FleetScreen(Screen):
                 style=palette.accent if live else palette.track,
             )
             text.append(f"  {project}", style=palette.track)
-            if by_project:
-                # This project's share of the sweep. Sessions in one project
-                # repeat the same figure — it is the PROJECT's total, and
-                # splitting it per session would need an attribution the
-                # transcripts do not record.
-                row = by_project.get(_encoded_project(real))
-                if row:
-                    text.append(f"  {_compact_count(row[0])}", style=palette.muted)
-                    if row[1]:
-                        text.append(f"  ${row[1]:,.0f}", style=palette.track)
+            if name in spent:  # its own, subagents included
+                text.append(f"  {dollars(spent[name][0])}", style=palette.muted)
         if hidden:
             text.append(f"\n  +{hidden} idle  (i to show)", style=palette.track)
         try:

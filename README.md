@@ -187,24 +187,43 @@ once. The model column is what explains ⑤: one session on Fable is enough to p
 that window for the whole fleet.
 
 Beside the count is what has gone through this machine all-time, and each row
-carries its project's share. `m` hides the figures.
+carries what that session itself has cost, subagents included. `m` hides the
+figures.
 
-### ⑩ API pricing
+### ⑩ API pricing, and the costs screen (`c`)
 
-The same spend broken down per model.
+Bottom right is the spend per model, dearest first. Press **`c`** for the costs
+screen:
 
-**Tokens are measured; dollars are derived from a dated table** — the date is on
-screen because prices change, and a figure from a stale table is honest only
-while it says which table it used.
+- On the left, every GitHub repo by what it cost. `↑` `↓` pick one.
+- On the right, that repo opened like a folder: models, months, sessions, main
+  chats against subagents, each with its cost and share. Space scrolls.
+- `←` `→` change the period: all time, today, last 7 days, this month, last month.
 
-**Cache reads set the total.** They are 63 of this machine's 66 billion tokens,
-and price at a tenth of the input rate on most models — a fortieth on Fable
-5.1 (writes at a quarter more on all of them). The headline
-per-model rate explains almost none of the figure, which is why the cache column
-sits next to the cost.
+In a terminal: `cfuel costs [repo] [--period this-month] [--json]`.
 
-**It is not a bill.** On a subscription the invoice is flat. This is what the same
-work would have cost pay-as-you-go.
+**Each request counts once, subagents included.** Claude Code writes a line per
+content block, all repeating the same usage, and a branched session starts with
+a copy of its parent.
+
+**The repo comes from the files the work touched**, not from the folder Claude
+was started in. A request that names no file goes with the repo worked on around
+it; a session with nothing to go on is `(unassigned)`.
+
+**Costs use the API price of the day.** The rates are stored beside the usage, so
+a later price change does not rewrite the past. **It is not a bill**: a
+subscription is flat.
+
+#### The usage log
+
+The numbers live in `~/.local/share/claude-swap/usage-log/`, one text file per
+day, in a git repository of its own that is committed daily and **never pushed**
+(it holds session names). The costs outlive Claude Code's transcripts.
+
+`cfuel costs --prune [DAYS]` deletes subagent transcripts and saved tool output
+untouched for 7 days (or DAYS), and only once they are in the log. **Main
+conversations are always kept**, so `--resume` is unaffected. There is no undo,
+so it asks first.
 
 ### ⑪ Keys
 
@@ -216,6 +235,9 @@ work would have cost pay-as-you-go.
 | `t` then `←` `→` | Adjust the threshold — **written to settings.json** |
 | `r` | Adopt the suggested threshold (downward only) |
 | `h` | Hide the engine's log line |
+| `c` | Open the costs screen (per repo, per model) |
+| `f` | Fetch every account's usage now |
+| `i` | Show / hide idle sessions |
 | `m` | Hide the token and cost figures |
 | `q` | Quit |
 
@@ -370,6 +392,8 @@ Everything upstream can do, under one name. `cfuel help` prints the full list.
 | `cfuel` | Open the screen |
 | `cfuel add` | Add the currently logged-in account |
 | `cfuel list` / `ls` | List accounts and their usage |
+| `cfuel costs [repo]` | Spend per repo and per model |
+| `cfuel costs --prune [DAYS]` | Delete old subagent transcripts and tool output, once counted |
 | `cfuel status` | Show the current account |
 | `cfuel switch [num\|email]` | Rotate, or jump to one account |
 | `cfuel remove` / `disable` / `enable` | Manage the rotation |
