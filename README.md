@@ -198,9 +198,15 @@ screen:
 - On the left, every GitHub repo by what it cost. `↑` `↓` pick one.
 - On the right, that repo opened like a folder: models, months, sessions, main
   chats against subagents, each with its cost and share. Space scrolls.
-- `←` `→` change the period: all time, today, last 7 days, this month, last month.
+- `←` `→` change the period: all time, today, last 7 or 30 days, this month, last month.
+- `d` turns the right side into **USD per day**, one fixed colour per model, for
+  the highlighted repo.
+- `/` searches the repos (`esc` clears it); `s` sorts by cost, A–Z or last used.
+- `p` switches the price: **then** is each model at its price that day, **now** is
+  the same work on the newest model of its family at today's price (Opus 5 → 5.6).
 
-In a terminal: `cfuel costs [repo] [--period this-month] [--json]`.
+In a terminal:
+`cfuel costs [repo] [--period this-month] [--price now] [--sort name] [--json]`.
 
 **Each request counts once, subagents included.** Claude Code writes a line per
 content block, all repeating the same usage, and a branched session starts with
@@ -208,10 +214,13 @@ a copy of its parent.
 
 **The repo comes from the files the work touched**, not from the folder Claude
 was started in. A request that names no file goes with the repo worked on around
-it; a session with nothing to go on is `(unassigned)`.
+it; a session with nothing to go on is `(unassigned)`. A folder you start Claude
+in is a project of its own even without git, marked `(local)`.
 
 **Costs use the API price of the day.** The rates are stored beside the usage, so
-a later price change does not rewrite the past. **It is not a bill**: a
+a later price change does not rewrite the past. A version the price table does
+not have yet borrows the nearest one in its family until it does. **It is not a
+bill**: a
 subscription is flat.
 
 #### The usage log

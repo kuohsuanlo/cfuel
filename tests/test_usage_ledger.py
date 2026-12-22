@@ -175,6 +175,19 @@ class TestRepo:
             "me/game": 1, "me/site": 1,
         }
 
+    def test_a_folder_claude_starts_in_is_a_project_without_git(self, world):
+        home = Path.home()
+        desk, ops = home / "desk", home / "desk" / "ops"
+        checkout(desk / "tool", "git@github.com:me/tool.git")
+        ops.mkdir()
+        for folder in (desk, ops):
+            name = str(folder).replace("/", "-").replace("_", "-").replace(".", "-")
+            (world.projects / name).mkdir(parents=True)
+        find = RepoFinder().of
+        assert find(f"{ops}/reports/x.md") == "(no GitHub) ops"
+        assert find(f"{desk}/tool/x.py") == "me/tool"
+        assert find(f"{desk}/notes.md") is None  # only where the repos are kept
+
     def test_nothing_to_go_on_says_so(self, world):
         world.write("aaa.jsonl", request("m1"))
         assert world.sweep()[0]["repo"] == usage_ledger.UNASSIGNED
@@ -213,6 +226,31 @@ class TestPrice:
             "claude-haiku-5-5": pytest.approx(0.0009),
             "claude-haiku-5-5 >100k": pytest.approx(0.0075),
         }
+
+    def test_a_version_the_table_lacks_takes_the_nearest(self, world, monkeypatch):
+        assert pricing.priced_as("claude-opus-5-7") == "claude-opus-5-6"
+        assert pricing.priced_as("claude-opus-3") == "claude-opus-4"
+        assert not pricing.is_known("claude-opus-5-7")
+        assert pricing.is_known("claude-opus-5-20260724")
+        assert pricing.is_known("claude-opus-5[1m]")
+        world.write("aaa.jsonl", request("m1", model="claude-opus-5-7"))
+        assert world.sweep()[0]["usd"] == pytest.approx(20.0)
+        # Once its own price is known, the guess is corrected, on disk too.
+        monkeypatch.setitem(pricing.PRICES, "claude-opus-5-7", (3.0, 15.0, 0.1))
+        assert load_rows(world.log)[0]["usd"] == pytest.approx(15.0)
+        world.write("aaa.jsonl", request("m2", model="claude-opus-5-7"))
+        (row,) = world.sweep()
+        assert row["usd"] == pytest.approx(30.0) and "estimate" not in row
+
+    def test_today_is_the_newest_model_of_the_family(self, world):
+        world.write("aaa.jsonl", request("m1", model="claude-opus-5"),
+                    request("m2", model="claude-haiku-4-5-20251001"))
+        rows = {row["model"]: row for row in world.sweep()}
+        assert rows["claude-opus-5"]["usd"] == pytest.approx(25.0)
+        assert rows["claude-opus-5"]["usd_now"] == pytest.approx(20.0)
+        assert rows["claude-haiku-4-5-20251001"]["usd_now"] == pytest.approx(0.5)
+        assert pricing.successor("claude-haiku-5-5 >100k") == "claude-haiku-5-5 >100k"
+        assert pricing.successor("gpt-9") is None
 
     def test_a_point_release_has_its_own_price(self):
         assert pricing.rates_for("claude-fable-5-2") == (8.0, 40.0, 0.2)

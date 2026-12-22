@@ -6,6 +6,7 @@ at the API's list price on the day it was done.
 
 from __future__ import annotations
 
+import math
 import subprocess
 import sys
 import threading
@@ -16,21 +17,33 @@ from pathlib import Path
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, VerticalScroll
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import Screen
-from textual.widgets import Footer, OptionList, Static
+from textual.widgets import Footer, Input, OptionList, Static
 
 from claude_swap import usage_ledger
 from claude_swap.brief import NARROW_BELOW
-from claude_swap.pricing import model_label
+from claude_swap.pricing import PRICES, model_label, successor
 from claude_swap.tui.theme import Palette
 
 #: How often the log is brought up to date while a screen is open.
 SWEEP_EVERY_S = 120.0
 
-PERIODS = ("all time", "today", "last 7 days", "this month", "last month")
+PERIODS = (
+    "all time", "today", "last 7 days", "last 30 days", "this month", "last month",
+)
+SORTS = ("cost", "A-Z", "last used")
 _BAR_W = 16
 _MAX_LEAVES = 10
+#: One hue per model, in a fixed order whose neighbours stay apart for
+#: colour-blind readers too; ``(dark theme, light theme)``.
+_HUES = (
+    ("#338ced", "#257de0"), ("#e76624", "#f47230"), ("#00a888", "#00b894"),
+    ("#d28e05", "#f2a600"), ("#e24d8b", "#ee7fac"), ("#0aac23", "#008a17"),
+    ("#9887ef", "#6a4ce2"), ("#eb6263", "#ec4647"),
+)
+_OTHER = "other"
+_AXIS_W = 8
 
 
 class CostFeed:
@@ -113,6 +126,8 @@ def in_period(rows: list[dict], period: str, today: date | None = None) -> list[
         first, last = today, today
     elif period == "last 7 days":
         first, last = today - timedelta(days=6), today
+    elif period == "last 30 days":
+        first, last = today - timedelta(days=29), today
     elif period == "this month":
         first, last = month, today
     elif period == "last month":
@@ -124,9 +139,33 @@ def in_period(rows: list[dict], period: str, today: date | None = None) -> list[
     return [row for row in rows if low <= row["day"] <= high]
 
 
+def at_todays_price(rows: list[dict]) -> list[dict]:
+    """The rows costed on today's newest model of each family."""
+    return [{**row, "usd": row["usd_now"]} for row in rows]
+
+
 def short_repo(repo: str) -> str:
-    """``owner/name`` -> ``name``; a repo with no GitHub keeps its remark."""
-    return repo if repo.startswith("(") else repo.rsplit("/", 1)[-1]
+    """``owner/name`` -> ``name``, and one that is not on GitHub says so."""
+    if repo.startswith("(no GitHub) "):
+        return f"{repo.removeprefix('(no GitHub) ')} (local)"
+    return repo.rsplit("/", 1)[-1]
+
+
+def ranked_repos(rows: list[dict], sort: str = "cost", search: str = "") -> list[tuple]:
+    """``(repo, USD)`` for repos matching every word of ``search``, in order."""
+    words = search.casefold().split()
+    ranking = [
+        (repo, usd) for repo, usd, *_ in usage_ledger.ranked(rows, "repo")
+        if all(word in repo.casefold() for word in words)
+    ]
+    if sort == "A-Z":
+        ranking.sort(key=lambda item: short_repo(item[0]).casefold())
+    elif sort == "last used":
+        last: dict[str, str] = {}
+        for row in rows:
+            last[row["repo"]] = max(last.get(row["repo"], ""), row["day"])
+        ranking.sort(key=lambda item: last[item[0]], reverse=True)
+    return ranking
 
 
 def dollars(usd: float) -> str:
@@ -140,8 +179,37 @@ def _tokens(count: float) -> str:
     return f"{count:.0f}"
 
 
-def detail_text(rows: list[dict], repo: str | None, width: int, colours: Palette) -> Text:
-    """One repo's spend as a folder tree: models, months, sessions, who ran it."""
+def _rate_leaves(rows: list[dict], today: bool) -> list[tuple[str, str]]:
+    """``(model, "$in/$out/$cache read")`` for each price the rows used."""
+    if today:
+        newest = {successor(row["model"]) for row in rows} - {None}
+        return [(model_label(name), _rates(PRICES[name])) for name in sorted(newest)]
+    seen: dict[tuple, str] = {}
+    for row in rows:
+        if row["usd_per_mtok"]:
+            key = (row["model"], tuple(row["usd_per_mtok"]))
+            seen[key] = max(seen.get(key, ""), row["day"])
+    out = []
+    for (model, rates), last in sorted(seen.items(), key=lambda item: item[0][0]):
+        later = any(m == model and day > last for (m, _), day in seen.items())
+        name = model_label(model) + (f" to {last[5:]}" if later else "")
+        out.append((name, _rates(rates)))
+    return out
+
+
+def _rates(rates) -> str:
+    return "/".join(f"${rate:g}" for rate in rates)
+
+
+def detail_text(
+    rows: list[dict], repo: str | None, width: int, colours: Palette,
+    *, today: bool = False,
+) -> Text:
+    """One repo's spend as a folder tree: models, months, sessions, who ran it.
+
+    ``today`` says the rows are at today's price, so each model is shown with
+    the one it was costed on.
+    """
     whole = sum(row["usd"] for row in rows)
     rows = [row for row in rows if repo is None or row["repo"] == repo]
     usd = sum(row["usd"] for row in rows)
@@ -149,7 +217,7 @@ def detail_text(rows: list[dict], repo: str | None, width: int, colours: Palette
     text.append(repo or "all repos", style=f"bold {colours.foreground}")
     text.append(f"   {dollars(usd)}", style=f"bold {colours.sev_ok}")
     if repo is not None and whole:
-        text.append(f"   {usd / whole:.1%} of everything", style=colours.muted)
+        text.append(f"   {usd / whole:.1%}", style=colours.muted)
     text.append(
         f"\n{sum(row['requests'] for row in rows):,} requests"
         f" · {_tokens(sum(row['tokens'] for row in rows))} tokens\n",
@@ -158,8 +226,16 @@ def detail_text(rows: list[dict], repo: str | None, width: int, colours: Palette
     if not rows:
         return text
     agent = {True: "subagents", False: "main chats"}
+
+    def model_name(model: str) -> str:
+        newest = successor(model)
+        label = model_label(model)
+        if not today or newest is None or model_label(newest) == label:
+            return label
+        return f"{label} → {model_label(newest).partition(' ')[2]}"
+
     branches: list[tuple[str, list[tuple[str, float]]]] = [
-        ("models", [(model_label(name), cost) for name, cost, *_ in
+        ("models", [(model_name(name), cost) for name, cost, *_ in
                     usage_ledger.ranked(rows, "model")]),
         ("months", sorted(((name, cost) for name, cost, *_ in
                            usage_ledger.ranked(rows, "month")), reverse=True)),
@@ -171,7 +247,7 @@ def detail_text(rows: list[dict], repo: str | None, width: int, colours: Palette
     bar = _BAR_W if width >= 56 else 0
     name_w = max(10, min(30, width - 7 - 9 - 6 - (bar + 2 if bar else 0)))
     for index, (branch, leaves) in enumerate(branches):
-        last = index == len(branches) - 1
+        last = False  # the prices close the tree
         text.append("\n" + ("└─ " if last else "├─ "), style=colours.track)
         text.append(f"{branch}/", style=f"bold {colours.accent}")
         rest = leaves[_MAX_LEAVES:]
@@ -193,12 +269,144 @@ def detail_text(rows: list[dict], repo: str | None, width: int, colours: Palette
                 text.append("·" * (bar - full), style=colours.track)
             text.append(f"{dollars(cost):>9}", style=colours.sev_ok)
             text.append(f"{share:>6.0%}", style=colours.muted)
+    text.append("\n└─ ", style=colours.track)
+    text.append("prices/", style=f"bold {colours.accent}")
+    text.append("  $/M in/out/cache read", style=colours.track)
+    rates = _rate_leaves(rows, today)
+    rate_w = max((len(name) for name, _ in rates), default=0)
+    for position, (name, price) in enumerate(rates):
+        text.append(
+            "\n   " + ("└─ " if position == len(rates) - 1 else "├─ "),
+            style=colours.track,
+        )
+        text.append(f"{name:<{rate_w}}", style=colours.foreground)
+        text.append(f"  {price}", style=colours.sev_ok)
+    return text
+
+
+def model_hues(rows: list[dict], dark: bool) -> dict[str, str]:
+    """A colour for each of the dearest models, oldest first; the rest share grey.
+
+    Taken from the whole log, so a model keeps its colour whichever repo or
+    period is on screen.
+    """
+    first: dict[str, str] = {}
+    for row in rows:
+        first[row["model"]] = min(first.get(row["model"], "9"), row["day"])
+    dearest = [name for name, *_ in usage_ledger.ranked(rows, "model")[:len(_HUES)]]
+    return {
+        name: hue[0 if dark else 1]
+        for name, hue in zip(sorted(dearest, key=lambda name: first[name]), _HUES)
+    }
+
+
+def _tick(top: float) -> float:
+    """A round step that cuts ``top`` into about four."""
+    power = 10 ** math.floor(math.log10(top / 4))
+    return next(power * m for m in (1, 2, 5, 10) if power * m >= top / 4)
+
+
+def daily_text(
+    rows: list[dict], repo: str | None, width: int, height: int,
+    colours: Palette, hues: dict[str, str],
+) -> Text:
+    """USD per day as stacked columns, one colour per model."""
+    rows = [row for row in rows if repo is None or row["repo"] == repo]
+    text = Text(no_wrap=True, overflow="ellipsis")
+    text.append(repo or "all repos", style=f"bold {colours.foreground}")
+    text.append(
+        f"   {dollars(sum(row['usd'] for row in rows))}", style=f"bold {colours.sev_ok}"
+    )
+    spent: dict[str, dict[str, float]] = {}
+    totals: dict[str, float] = {}
+    for row in rows:
+        name = row["model"] if row["model"] in hues else _OTHER
+        day = spent.setdefault(row["day"], {})
+        day[name] = day.get(name, 0.0) + row["usd"]
+        totals[name] = totals.get(name, 0.0) + row["usd"]
+    by_day = {day: sum(models.values()) for day, models in spent.items()}
+    if not by_day or max(by_day.values()) <= 0:
+        text.append("\nnothing spent in this period", style=colours.track)
+        return text
+    order = [name for name in (*hues, _OTHER) if totals.get(name)]
+    paint = {**hues, _OTHER: colours.muted}
+
+    room = max(10, width - _AXIS_W - 1)
+    last = date.fromisoformat(max(by_day))
+    span = (last - date.fromisoformat(min(by_day))).days + 1
+    shown = min(span, room)
+    days = [(last - timedelta(days=shown - 1 - i)).isoformat() for i in range(shown)]
+    slot = min(8, room // shown)
+    bar = slot - 1 if slot > 1 else 1
+    peak = max(days, key=lambda day: by_day.get(day, 0.0))
+    text.append(
+        f"\npeak {dollars(by_day.get(peak, 0.0))} on {peak[5:]}"
+        f" · {dollars(sum(by_day.get(day, 0.0) for day in days) / shown)} a day"
+        + (f" · last {shown} of {span} days" if shown < span else ""),
+        style=colours.muted,
+    )
+
+    label_w = max(len(model_label(name)) for name in order) + 14
+    per_line = max(1, width // label_w)
+    legend_h = math.ceil(len(order) / per_line)
+    rows_h = max(6, height - 5 - legend_h)
+    step = _tick(max(by_day.get(peak, 0.0), 0.01))
+    top = math.ceil(by_day[peak] / step - 1e-9) * step
+    unit = top / rows_h
+    ticks = {
+        round(step * n / unit) - 1: step * n for n in range(1, round(top / step) + 1)
+    }
+
+    def at(day: str, level: float) -> str | None:
+        for name in order:
+            level -= spent.get(day, {}).get(name, 0.0)
+            if level < 0:
+                return name
+        return None
+
+    for row in range(rows_h - 1, -1, -1):
+        mark = dollars(ticks[row]) if row in ticks else ""
+        text.append(f"\n{mark:>{_AXIS_W - 1}} ", style=colours.muted)
+        text.append("┤" if mark else "│", style=colours.track)
+        for day in days:
+            cells = [at(day, (row + (k + 0.5) / 8) * unit) for k in range(8)]
+            if cells[0] is None:
+                small = row == 0 and by_day.get(day, 0.0) > 0
+                text.append(
+                    ("▁" if small else " ") * bar,
+                    style=paint[max(spent[day], key=spent[day].get)] if small else "",
+                )
+            else:
+                same = next((k for k in range(8) if cells[k] != cells[0]), 8)
+                style = paint[cells[0]]
+                if same < 8 and cells[same] is not None:
+                    style += f" on {paint[cells[same]]}"
+                text.append("▁▂▃▄▅▆▇█"[same - 1] * bar, style=style)
+            text.append(" " * (slot - bar))
+    text.append(f"\n{'$0':>{_AXIS_W - 1}} └" + "─" * (shown * slot), style=colours.track)
+    axis = [" "] * (shown * slot)
+    every = math.ceil(7 / slot)
+    for index in range(0, shown, every):
+        if index * slot + 5 <= len(axis) or index == 0:
+            axis[index * slot:index * slot + 5] = days[index][5:]
+    text.append("\n" + " " * (_AXIS_W + 1) + "".join(axis), style=colours.muted)
+    for index, name in enumerate(order):
+        text.append("\n" if index % per_line == 0 else "")
+        text.append("■ ", style=paint[name])
+        label = name if name == _OTHER else model_label(name)
+        text.append(f"{label:<{label_w - 13}}", style=colours.foreground)
+        text.append(f"{dollars(totals[name]):>9}  ", style=colours.muted)
     return text
 
 
 class CostsScreen(Screen):
     BINDINGS = [
-        Binding("escape,c,q", "app.pop_screen", "Back"),
+        Binding("escape", "back", "Back"),
+        Binding("c,q", "app.pop_screen", show=False),
+        Binding("d", "daily", "Daily / tree"),
+        Binding("slash", "search", "Search"),
+        Binding("s", "sort", "Sort"),
+        Binding("p", "price", "Then / now"),
         Binding("left", "period(-1)", "Period"),
         Binding("right", "period(1)", "Period", show=False),
         Binding("space", "more", "Scroll"),
@@ -207,18 +415,25 @@ class CostsScreen(Screen):
     def __init__(self) -> None:
         super().__init__()
         self._period = 0
+        self._sort = 0
+        self._today = False
+        self._daily = False
+        self._search = ""
         self._repos: list[str | None] = []
         self._drawn: tuple | None = None
 
     def compose(self) -> ComposeResult:
         yield Static("", id="costs-title")
         with Horizontal(id="costs-body"):
-            yield OptionList(id="costs-repos")
+            with Vertical(id="costs-left"):
+                yield Input(placeholder="repo name", id="costs-search")
+                yield OptionList(id="costs-repos")
             with VerticalScroll(id="costs-detail", can_focus=False):
                 yield Static("", id="costs-tree")
         yield Footer()
 
     def on_mount(self) -> None:
+        self.query_one(Input).display = False
         self.query_one(OptionList).focus()
         self._refresh_all()
         self.set_interval(1.0, self._refresh_all)
@@ -232,6 +447,52 @@ class CostsScreen(Screen):
         self._period = (self._period + step) % len(PERIODS)
         self._refresh_all()
 
+    def action_price(self) -> None:
+        self._today = not self._today
+        self._refresh_all()
+
+    def action_daily(self) -> None:
+        self._daily = not self._daily
+        self.query_one("#costs-detail").scroll_home(animate=False)
+        self._show_detail()
+
+    def action_sort(self) -> None:
+        self._sort = (self._sort + 1) % len(SORTS)
+        self._refresh_all()
+
+    def action_search(self) -> None:
+        box = self.query_one(Input)
+        box.display = True
+        box.focus()
+
+    def action_back(self) -> None:
+        """Out of the search first, then out of the screen."""
+        box = self.query_one(Input)
+        if box.display:
+            box.value = ""
+            box.display = False
+            self.query_one(OptionList).focus()
+        else:
+            self.app.pop_screen()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        self._search = event.value
+        self._refresh_all()
+        # Straight to the best match: the point of a search is its detail.
+        found = len(self._repos) > 1 and bool(event.value.strip())
+        self.query_one(OptionList).highlighted = 1 if found else 0
+
+    def on_input_submitted(self, _event) -> None:
+        self.query_one(OptionList).focus()
+
+    def on_key(self, event) -> None:
+        """Arrows still pick a repo while the search box has the keyboard."""
+        if self.focused is self.query_one(Input) and event.key in ("up", "down"):
+            listing = self.query_one(OptionList)
+            (listing.action_cursor_up if event.key == "up"
+             else listing.action_cursor_down)()
+            event.stop()
+
     def action_more(self) -> None:
         """Page through the tree; from the end, back to the top."""
         pane = self.query_one("#costs-detail")
@@ -241,23 +502,33 @@ class CostsScreen(Screen):
             pane.scroll_page_down(animate=False)
 
     def _rows(self) -> list[dict]:
-        return in_period(feed.rows, PERIODS[self._period])
+        rows = in_period(feed.rows, PERIODS[self._period])
+        return at_todays_price(rows) if self._today else rows
 
     def _refresh_all(self) -> None:
         feed.poll()
         colours = Palette.from_theme(self.app.current_theme)
         rows = self._rows()
         title = Text(no_wrap=True, overflow="ellipsis")
-        title.append("Costs  ", style=f"bold {colours.foreground}")
+        if not self.has_class("narrow"):
+            title.append("Costs  ", style=f"bold {colours.foreground}")
         title.append(
             dollars(sum(row["usd"] for row in rows)), style=f"bold {colours.sev_ok}"
         )
         title.append(f"  ← {PERIODS[self._period]} →", style=colours.accent)
         if feed.progress is not None:
             title.append(f"  counting {feed.progress:.0%}", style=colours.sev_warn)
-        title.append("  API list price of the day, not a bill", style=colours.track)
+        title.append(
+            "  now: on today's models" if self._today else "  then: price of the day",
+            style=colours.sev_warn if self._today else colours.muted,
+        )
+        title.append(f"  sorted by {SORTS[self._sort]}", style=colours.muted)
+        title.append("  not a bill", style=colours.track)
         self.query_one("#costs-title", Static).update(title)
-        drawn = (feed.version, self._period, self.app.theme)
+        drawn = (
+            feed.version, self._period, self.app.theme,
+            self._today, self._sort, self._search,
+        )
         if drawn != self._drawn:
             self._drawn = drawn
             self._fill_list(rows, colours)
@@ -267,14 +538,16 @@ class CostsScreen(Screen):
         """Rebuild the list with the same repo still highlighted."""
         listing = self.query_one(OptionList)
         chosen = self._chosen()
-        ranking = usage_ledger.ranked(rows, "repo")
-        if chosen is not None and all(repo != chosen for repo, *_ in ranking):
-            ranking.append((chosen, 0.0, 0, 0))  # idle this period, still picked
-        whole = sum(usd for _, usd, *_ in ranking)
+        ranking = ranked_repos(rows, SORTS[self._sort], self._search)
+        if chosen is not None and not self._search and all(
+            repo != chosen for repo, _ in ranking
+        ):
+            ranking.append((chosen, 0.0))  # idle this period, still picked
+        whole = sum(row["usd"] for row in rows)
         width = max(24, listing.content_size.width or 40)
         prompts = []
         for name, usd in [("all repos", whole)] + [
-            (short_repo(repo), usd) for repo, usd, *_ in ranking
+            (short_repo(repo), usd) for repo, usd in ranking
         ]:
             line = Text(no_wrap=True)
             label = Text(name, style=colours.foreground)
@@ -283,7 +556,7 @@ class CostsScreen(Screen):
             line.append(f"{dollars(usd):>10}", style=colours.sev_ok)
             line.append(f"{usd / whole if whole else 0:>5.0%}", style=colours.muted)
             prompts.append(line)
-        self._repos = [None, *(repo for repo, *_ in ranking)]
+        self._repos = [None, *(repo for repo, _ in ranking)]
         listing.clear_options()
         listing.add_options(prompts)
         listing.highlighted = (
@@ -302,7 +575,17 @@ class CostsScreen(Screen):
 
     def _show_detail(self) -> None:
         pane = self.query_one("#costs-detail")
-        self.query_one("#costs-tree", Static).update(detail_text(
-            self._rows(), self._chosen(), pane.content_size.width or 60,
-            Palette.from_theme(self.app.current_theme),
-        ))
+        theme = self.app.current_theme
+        colours = Palette.from_theme(theme)
+        tree = self.query_one("#costs-tree", Static)
+        width = tree.size.width or max(20, pane.content_size.width - 1)
+        if self._daily:
+            text = daily_text(
+                self._rows(), self._chosen(), width, pane.content_size.height or 24,
+                colours, model_hues(feed.rows, theme.dark),
+            )
+        else:
+            text = detail_text(
+                self._rows(), self._chosen(), width, colours, today=self._today
+            )
+        tree.update(text)

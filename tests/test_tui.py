@@ -117,6 +117,7 @@ def _cost_row(repo, usd, *, model="claude-opus-5-5", session="s", day="2026-12-0
     return {
         "repo": repo, "session": session, "model": model, "version": "2.1.0",
         "agent": agent, "requests": 1, "tokens": 1000, "usd": usd, "day": day,
+        "usd_now": usd / 2, "usd_per_mtok": [4.0, 20.0, 0.2],
     }
 
 
@@ -3718,9 +3719,9 @@ class TestCostsScreen:
             await pilot.press("down")
             await pilot.pause()
             tree = self._tree(app)
-            assert tree.startswith("me/big") and "90.0% of everything" in tree
+            assert tree.startswith("me/big") and "90.0%" in tree
             assert "$700" in tree and "78%" in tree and "Haiku" not in tree
-            for branch in ("models/", "months/", "sessions/", "run by/"):
+            for branch in ("models/", "months/", "sessions/", "run by/", "prices/"):
                 assert branch in tree
             await pilot.press("escape")
             await pilot.pause()
@@ -3740,7 +3741,7 @@ class TestCostsScreen:
         app = _fleet_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
         async with app.run_test(size=(140, 45)) as pilot:
             await self._open(pilot, app)
-            await pilot.press("down", "right", "right", "right")
+            await pilot.press("down", "right", "right", "right", "right")
             await pilot.pause()
             assert "this month" in str(app.screen.query_one("#costs-title").render())
             assert self._repos(app) == ["all", "big"]
@@ -3758,3 +3759,125 @@ class TestCostsScreen:
             detail = app.screen.query_one("#costs-detail").region
             assert listing.bottom <= detail.y and detail.width == 42
             assert all(len(line) <= 38 for line in self._tree(app).splitlines()[3:])
+
+    async def test_p_shows_the_same_work_at_todays_prices(
+        self, tmp_path, fake_fleet_engine
+    ):
+        app = _fleet_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+        async with app.run_test(size=(140, 45)) as pilot:
+            await self._open(pilot, app)
+            assert "$4/$20/$0.2" in self._tree(app)
+            await pilot.press("p")
+            await pilot.pause()
+            assert "now:" in str(app.screen.query_one("#costs-title").render())
+            tree = self._tree(app)
+            assert "$500" in tree and "Opus 5.5 → 5.6" in tree
+            await pilot.press("p")
+            await pilot.pause()
+            assert "$1,000" in self._tree(app)
+
+    async def test_search_and_sort(self, tmp_path, fake_fleet_engine):
+        app = _fleet_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+        async with app.run_test(size=(140, 45)) as pilot:
+            await self._open(pilot, app)
+            from claude_swap.tui import costs
+
+            costs.feed.rows = [
+                *self.ROWS, _cost_row("(no GitHub) Alps", 1.0, day="2026-12-09")
+            ]
+            costs.feed.version += 1
+            await pilot.press("s")
+            await pilot.pause()
+            assert self._repos(app) == ["all", "Alps", "big", "small"]
+            await pilot.press("s")
+            await pilot.pause()
+            assert self._repos(app) == ["all", "Alps", "big", "small"]
+            await pilot.press("s", "slash", *"smal")  # `s` types here, not sorts
+            await pilot.pause()
+            assert self._repos(app) == ["all", "small"]
+            assert self._tree(app).startswith("me/small")
+            await pilot.press("escape")
+            await pilot.pause()
+            assert len(self._repos(app)) == 4
+            await pilot.press("escape")
+            await pilot.pause()
+            assert not app.screen.query("#costs-tree")
+
+    async def test_d_draws_each_day_in_the_models_colours(
+        self, tmp_path, fake_fleet_engine
+    ):
+        app = _fleet_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+        async with app.run_test(size=(140, 45)) as pilot:
+            await self._open(pilot, app)
+            await pilot.press("down", "d")
+            await pilot.pause()
+            chart = self._tree(app)
+            assert chart.startswith("me/big   $900")
+            assert "peak $900 on 12-01" in chart and "┤" in chart and "12-01" in chart
+            assert "■ Opus 5.5" in chart and "■ Fable 5.2" in chart
+            assert "Haiku" not in chart
+            await pilot.press("d")
+            await pilot.pause()
+            assert "models/" in self._tree(app)
+
+
+class TestDailyChart:
+    from claude_swap.tui.theme import Palette
+
+    PALETTE = Palette.DARK
+
+    def _draw(self, rows, width=60, height=20):
+        from claude_swap.tui.costs import daily_text, model_hues
+
+        hues = model_hues(rows, dark=True)
+        return daily_text(rows, None, width, height, self.PALETTE, hues), hues
+
+    def test_a_column_is_as_tall_as_its_day_and_split_by_model(self):
+        text, hues = self._draw([
+            _cost_row("a", 300.0, day="2026-12-01"),
+            _cost_row("a", 100.0, day="2026-12-01", model="claude-fable-5-2"),
+            _cost_row("a", 200.0, day="2026-12-03"),
+        ])
+        lines = text.plain.splitlines()
+        plot = [line[9:] for line in lines if line[8:9] in ("│", "┤")]
+        first = sum(line[0] != " " for line in plot)
+        third = sum(line[16] != " " for line in plot)
+        assert first == len(plot) and third == pytest.approx(first / 2, abs=1)
+        assert all(line[8:15].strip() == "" for line in plot)  # nothing on the 2nd
+        cells = {}
+        for span in text.spans:
+            for name, hue in hues.items():
+                if str(span.style) == hue and "█" in text.plain[span.start:span.end]:
+                    cells[name] = cells.get(name, 0) + 1
+        assert cells["claude-opus-5-5"] > cells["claude-fable-5-2"] > 0
+
+    def test_every_line_fits_and_old_days_are_left_out_aloud(self):
+        rows = [
+            _cost_row("a", 5.0 + i, day=f"2026-{month:02}-{i:02}")
+            for month in (9, 10, 11, 12) for i in range(1, 29)
+        ]
+        for width in (36, 60, 81):
+            text, _ = self._draw(rows, width=width)
+            assert max(len(line) for line in text.plain.splitlines()[2:]) <= width
+            assert "of 119 days" in text.plain
+
+    def test_the_ninth_model_is_other_and_colours_survive_a_filter(self):
+        from claude_swap.tui.costs import daily_text, model_hues
+
+        rows = [
+            _cost_row("a", 100.0 - i, model=f"claude-opus-{i}", day=f"2026-12-{i:02}")
+            for i in range(1, 11)
+        ]
+        hues = model_hues(rows, dark=True)
+        assert len(hues) == 8 and len(set(hues.values())) == 8
+        text = daily_text(rows[4:], None, 70, 30, self.PALETTE, hues)
+        assert "■ other" in text.plain
+        start = text.plain.index("■ Opus 7")
+        assert any(
+            s.start == start and str(s.style) == hues["claude-opus-7"]
+            for s in text.spans
+        )
+
+    def test_an_empty_period_says_so(self):
+        text, _ = self._draw([])
+        assert "nothing spent" in text.plain

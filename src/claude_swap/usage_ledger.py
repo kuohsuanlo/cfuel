@@ -18,8 +18,9 @@ parent; summing lines over-counted a long chat three times. The ids make a
 re-read harmless too, even with the reading positions lost.
 
 WHICH REPO is read off the work itself: the paths in a request's tool calls,
-resolved to the git checkout that holds them. A request that names no path
-belongs to the repo worked on around it.
+resolved to the git checkout that holds them. A folder Claude is started in is
+a project too, git or not, unless it is just where the checkouts are kept. A
+request that names no path belongs to the repo worked on around it.
 """
 
 from __future__ import annotations
@@ -41,6 +42,7 @@ from pathlib import Path
 
 from claude_swap import pricing
 from claude_swap.locking import FileLock
+from claude_swap.paths import get_backup_root, get_claude_config_home
 
 ID_BYTES = 8
 UNASSIGNED = "(unassigned)"
@@ -66,6 +68,10 @@ class RepoFinder:
 
     def __init__(self, home: Path | None = None) -> None:
         self.home = str(home or Path.home())
+        try:
+            self._started_in = set(os.listdir(get_claude_config_home() / "projects"))
+        except OSError:
+            self._started_in = set()
         self._chains: dict[str, tuple[tuple[str, str], ...]] = {}
         self._paths = re.compile(
             r"(?:~|\$HOME|\$\{HOME\}|" + re.escape(self.home) + r")(/[\w.@+/-]+)",
@@ -99,8 +105,22 @@ class RepoFinder:
             git = os.path.join(path, ".git")
             if os.path.exists(git):
                 known = ((path, self._remote(git)), *known)
+            elif not known and self._is_project(path):
+                known = ((path, ""),)
             self._chains[path] = known
         return known
+
+    def _is_project(self, path: str) -> bool:
+        """Whether Claude is started right here, and not to reach the repos in it."""
+        if re.sub(r"[^A-Za-z0-9]", "-", path) not in self._started_in:
+            return False
+        try:
+            with os.scandir(path) as inside:
+                return not any(
+                    os.path.exists(os.path.join(item.path, ".git")) for item in inside
+                )
+        except OSError:
+            return False
 
     @staticmethod
     def _remote(git: str) -> str:
@@ -286,6 +306,8 @@ class UsageLedger:
             return
         rows: dict[Key, list] = {}
         for row in _read_rows(self._day_path(day)):
+            row["day"] = day
+            _reprice(row)
             rows[_key(row)] = [
                 row["requests"], [row[name] for name in _COUNTS],
                 row["usd_per_mtok"], row["usd"],
@@ -307,6 +329,7 @@ class UsageLedger:
                     "version": version, "agent": agent, "requests": requests,
                     **dict(zip(_COUNTS, counts)),
                     "usd_per_mtok": rates, "usd": round(usd, 6),
+                    **({} if pricing.is_known(model) else {"estimate": True}),
                 }, ensure_ascii=False)
                 for (repo, session, model, version, agent),
                     (requests, counts, rates, usd)
@@ -557,6 +580,16 @@ def _read_rows(path: Path) -> list[dict]:
         return []
 
 
+def _reprice(row: dict) -> dict:
+    """Replace a price guessed from a neighbouring version, once it is known."""
+    if row.get("estimate") and pricing.is_known(row["model"]):
+        rates = pricing.rates_for(row["model"], row.get("day"))
+        row["usd_per_mtok"] = list(rates)
+        row["usd"] = pricing.cost([row[name] for name in _COUNTS], rates)
+        del row["estimate"]
+    return row
+
+
 def _replace(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     scratch = path.with_name(f"{path.name}.{os.getpid()}.tmp")
@@ -568,13 +601,23 @@ def _replace(path: Path, data: bytes) -> None:
 
 
 def load_rows(root: Path) -> list[dict]:
-    """Every line of the log, each with its ``day`` and total ``tokens``."""
+    """Every line of the log, with its ``day``, total ``tokens`` and ``usd_now``.
+
+    ``usd`` is the price of the day. ``usd_now`` is the same tokens on the
+    newest model of the same family, at today's price.
+    """
     rows = []
     for path in sorted((root / "days").glob("*/*/*.jsonl")):
         day = f"{path.parent.parent.name}-{path.parent.name}-{path.stem}"
         for row in _read_rows(path):
             row["day"] = day
-            row["tokens"] = sum(row[name] for name in _COUNTS)
+            _reprice(row)
+            counts = [row[name] for name in _COUNTS]
+            row["tokens"] = sum(counts)
+            newest = pricing.successor(row["model"])
+            row["usd_now"] = pricing.cost(
+                counts, pricing.PRICES[newest] if newest else None
+            )
             rows.append(row)
     return rows
 
@@ -596,8 +639,6 @@ def ranked(rows: Iterable[dict], field_name: str) -> list[tuple[str, float, int,
 
 def project_roots() -> list[Path]:
     """Where transcripts live: the default login's, then each session profile's."""
-    from claude_swap.paths import get_backup_root, get_claude_config_home
-
     roots = [get_claude_config_home() / "projects"]
     for path in sorted((get_backup_root() / "sessions").glob("*/projects")):
         if not path.is_symlink():  # shared history is the same files again

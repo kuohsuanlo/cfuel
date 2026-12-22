@@ -340,7 +340,9 @@ def _costs_command(argv: list[str]) -> None:
     from claude_swap import usage_ledger
     from claude_swap.paths import get_backup_root, get_claude_config_home
     from claude_swap.pricing import model_label
-    from claude_swap.tui.costs import PERIODS, dollars, in_period
+    from claude_swap.tui.costs import (
+        PERIODS, at_todays_price, dollars, in_period, ranked_repos,
+    )
 
     parser = argparse.ArgumentParser(
         prog=f"{_prog_name()} costs",
@@ -353,6 +355,17 @@ def _costs_command(argv: list[str]) -> None:
     parser.add_argument(
         "--period", choices=[name.replace(" ", "-") for name in PERIODS],
         default="all-time",
+    )
+    parser.add_argument(
+        "--price", choices=["then", "now"], default="then",
+        help=(
+            "then: each model at its price that day (default). now: the same "
+            "work on the newest model of each family, at today's price"
+        ),
+    )
+    parser.add_argument(
+        "--sort", choices=["cost", "name", "recent"], default="cost",
+        help="Order of the repos",
     )
     parser.add_argument("--json", action="store_true", help="Print the rows as JSON")
     parser.add_argument(
@@ -412,17 +425,25 @@ def _costs_command(argv: list[str]) -> None:
     if args.json:
         print(json.dumps(rows, ensure_ascii=False))
         return
+    now = args.price == "now"
+    if now:
+        rows = at_todays_price(rows)
     whole = sum(row["usd"] for row in rows)
-    print(f"{accent(dollars(whole))}  {args.period.replace('-', ' ')}, "
-          "at the API list price of each day")
-    for title, field, limit in (("Models", "model", 99), ("Repos", "repo", 30)):
+    print(f"{accent(dollars(whole))}  {args.period.replace('-', ' ')}, " + (
+        "on the newest model of each family, at today's API price" if now
+        else "at the API list price of each day"))
+    models = [
+        (model_label(name), usd) for name, usd, *_ in usage_ledger.ranked(rows, "model")
+    ]
+    order = {"cost": "cost", "name": "A-Z", "recent": "last used"}[args.sort]
+    for title, ranking, limit in (
+        ("Models", models, 99), ("Repos", ranked_repos(rows, order), 30)
+    ):
         print(f"\n{title}")
-        ranking = usage_ledger.ranked(rows, field)
-        for name, usd, *_ in ranking[:limit]:
-            label = model_label(name) if field == "model" else name
+        for label, usd in ranking[:limit]:
             print(f"  {dollars(usd):>10} {usd / whole if whole else 0:>5.0%}  {label}")
         if len(ranking) > limit:
-            rest = sum(usd for _, usd, *_ in ranking[limit:])
+            rest = sum(usd for _, usd in ranking[limit:])
             print(f"  {dollars(rest):>10} {rest / whole if whole else 0:>5.0%}  "
                   f"+{len(ranking) - limit} more")
 

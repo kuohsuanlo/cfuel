@@ -301,11 +301,22 @@ AddTokenModal Input {
     height: 1fr;
 }
 
-#costs-repos {
+#costs-left {
     width: 46;
     height: 1fr;
-    border: none;
     border-right: solid $panel;
+}
+
+#costs-search {
+    height: 1;
+    border: none;
+    padding: 0 1;
+    background: $panel;
+}
+
+#costs-repos {
+    height: 1fr;
+    border: none;
     background: $background;
     padding: 0 1;
     scrollbar-size-vertical: 1;
@@ -335,7 +346,7 @@ AddTokenModal Input {
     layout: vertical;
 }
 
-.narrow #costs-repos {
+.narrow #costs-left {
     width: 1fr;
     height: 40%;
     border-right: none;
