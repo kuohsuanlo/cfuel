@@ -17,6 +17,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from unittest.mock import patch
@@ -128,6 +129,7 @@ def _no_cost_sweep(monkeypatch):
 
     monkeypatch.setattr(costs.feed, "enabled", False)
     costs.feed.rows = []
+    costs.feed.disk = {}
     costs.feed.version += 1
 
 
@@ -3836,6 +3838,78 @@ class TestCostsScreen:
             assert "models/" in self._tree(app)
 
 
+@pytest.mark.asyncio
+class TestOldLogs:
+    """The costs screen says where the logs are and offers to clear old ones."""
+
+    DISK = {"chats": 21_000_000_000, "subagents": 30_000_000_000, "tools": 5_000_000,
+            "old_files": 1200, "old_bytes": 12_500_000_000, "log": 21_000_000}
+
+    async def _open(self, pilot, monkeypatch, disk):
+        from claude_swap.tui import costs
+
+        cleared = []
+        monkeypatch.setattr(
+            costs.feed, "clear_old", lambda: cleared.append(1) or (1200, 12.5e9)
+        )
+        await settle(pilot)
+        costs.feed.disk = disk
+        await pilot.press("c")
+        await pilot.pause()
+        await pilot.pause()
+        return cleared
+
+    @pytest.mark.parametrize("size", [(150, 45), (46, 45)])
+    async def test_it_says_where_and_how_big(
+        self, tmp_path, fake_fleet_engine, monkeypatch, size
+    ):
+        app = _fleet_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+        async with app.run_test(size=size) as pilot:
+            await self._open(pilot, monkeypatch, {**self.DISK, "old_bytes": 9_000_000})
+            line = app.screen.query_one("#costs-disk")
+            said = str(line.render())
+            assert "51.0 GB" in said and "/projects" in said
+            assert "21 MB" in said and "usage-log" in said
+            assert "x: clear 9 MB" in said
+            assert line.region.height >= 3 and line.region.bottom <= 45
+
+    async def test_a_lot_to_clear_is_offered_once_and_only_deleted_on_yes(
+        self, tmp_path, fake_fleet_engine, monkeypatch
+    ):
+        from claude_swap.tui.modals import ConfirmModal
+
+        app = _fleet_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+        async with app.run_test(size=(140, 45)) as pilot:
+            cleared = await self._open(pilot, monkeypatch, self.DISK)
+            assert isinstance(app.screen, ConfirmModal)
+            assert "1,200" in app.screen._message and "12.5 GB" in app.screen._message
+            await pilot.press("n")
+            await pilot.pause()
+            app.screen._refresh_all()
+            await pilot.pause()
+            assert not isinstance(app.screen, ConfirmModal) and cleared == []
+            await pilot.press("x")
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmModal)
+            await pilot.press("y")
+            await app.workers.wait_for_complete()
+            assert cleared == [1]
+
+    async def test_nothing_old_asks_nothing(
+        self, tmp_path, fake_fleet_engine, monkeypatch
+    ):
+        from claude_swap.tui.modals import ConfirmModal
+
+        app = _fleet_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+        async with app.run_test(size=(140, 45)) as pilot:
+            await self._open(
+                pilot, monkeypatch, {**self.DISK, "old_files": 0, "old_bytes": 0}
+            )
+            await pilot.press("x")
+            await pilot.pause()
+            assert not isinstance(app.screen, ConfirmModal)
+
+
 class TestDailyChart:
     from claude_swap.tui.theme import Palette
 
@@ -3896,3 +3970,86 @@ class TestDailyChart:
     def test_an_empty_period_says_so(self):
         text, _ = self._draw([])
         assert "nothing spent" in text.plain
+
+
+@pytest.mark.asyncio
+class TestHideNames:
+    """`e`: one key takes every email, account and session name off the screen."""
+
+    @staticmethod
+    def _screen(app) -> str:
+        return "\n".join(
+            "".join(segment.text for segment in strip)
+            for strip in app.screen._compositor.render_strips()
+        )
+
+    @pytest.mark.parametrize("size", [(150, 50), (46, 50)])
+    async def test_nothing_that_names_anyone_is_left(
+        self, tmp_path, fake_fleet_engine, monkeypatch, size
+    ):
+        from claude_swap.tui import costs
+
+        accounts = [
+            make_account(1, email="first.person@example.com", active=True),
+            make_account(2, email="second@example.com", alias="workbox"),
+        ]
+        secrets = ("first.person", "second", "example.com", "workbox", "@",
+                   "secret-chat", "secret-folder", "someone")
+        app = _fleet_app(FakeSwitcher(accounts, tmp_path))
+        async with app.run_test(size=size) as pilot:
+            await settle(pilot)
+            rows = [("secret-chat", "busy", "secret-folder", "/x", "Opus 5.5\x00live")]
+            monkeypatch.setattr(
+                app.screen, "_collect_running_instances", lambda: rows
+            )
+            app.screen._latest = SimpleNamespace(
+                kind="switch", human=lambda: "switched to Account-2 (second@example.com)"
+            )
+            costs.feed.rows = [_cost_row("someone/tool", 5.0, session="secret-chat")]
+            costs.feed.version += 1
+            app.screen._display_tick()
+            await pilot.pause()
+            before = self._screen(app)
+            assert "first.person" in before and "secret-chat" in before
+
+            await pilot.press("e")
+            await pilot.pause()
+            app.screen._display_tick()
+            await pilot.pause()
+            after = self._screen(app)
+            for secret in secrets:
+                assert secret not in after, secret
+            assert "session 1" in after
+            assert app.without_names("Switched to second@example.com") == "Switched to "
+
+            for key in ("c", "d"):
+                await pilot.press(key)
+                await pilot.pause()
+                await pilot.press("down")
+                await pilot.pause()
+                shown = self._screen(app) + str(
+                    app.screen.query_one("#costs-tree").render()
+                )
+                assert "tool" in shown
+                for secret in secrets:
+                    assert secret not in shown, secret
+            await pilot.press("d", "e", "down")
+            await pilot.pause()
+            assert "someone/tool" in str(app.screen.query_one("#costs-tree").render())
+
+    async def test_it_stays_hidden_after_a_restart(self, tmp_path, fake_fleet_engine):
+        fake = FakeSwitcher(
+            [make_account(1, email="first.person@example.com", active=True)], tmp_path
+        )
+        app = _fleet_app(fake)
+        async with app.run_test(size=(140, 45)) as pilot:
+            await settle(pilot)
+            await pilot.press("e")
+            await pilot.pause()
+        app = _fleet_app(fake)
+        async with app.run_test(size=(140, 45)) as pilot:
+            await settle(pilot)
+            assert "first.person" not in self._screen(app)
+            await pilot.press("e")
+            await pilot.pause()
+            assert "first.person" in self._screen(app)

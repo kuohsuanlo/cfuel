@@ -341,7 +341,8 @@ def _costs_command(argv: list[str]) -> None:
     from claude_swap.paths import get_backup_root, get_claude_config_home
     from claude_swap.pricing import model_label
     from claude_swap.tui.costs import (
-        PERIODS, at_todays_price, dollars, in_period, ranked_repos,
+        PERIODS, at_todays_price, dollars, in_period, ranked_repos, short_path,
+        size_text,
     )
 
     parser = argparse.ArgumentParser(
@@ -369,7 +370,7 @@ def _costs_command(argv: list[str]) -> None:
     )
     parser.add_argument("--json", action="store_true", help="Print the rows as JSON")
     parser.add_argument(
-        "--prune", nargs="?", type=int, const=7, metavar="DAYS",
+        "--prune", nargs="?", type=int, const=usage_ledger.KEEP_DAYS, metavar="DAYS",
         help=(
             "Delete subagent transcripts and saved tool output untouched for "
             "DAYS (default 7), once counted. Main conversations are kept."
@@ -396,8 +397,7 @@ def _costs_command(argv: list[str]) -> None:
         if not swept:
             error("Error: the usage log is being updated; try again in a moment")
             sys.exit(1)
-        projects = get_claude_config_home() / "projects"
-        found = ledger.prunable([projects], args.prune * 86400.0)
+        found = ledger.prunable(usage_ledger.project_roots(), args.prune * 86400.0)
         size = sum(size for _, size in found)
         print(f"{len(found):,} files, {size / 1e9:.1f} GB, untouched for "
               f"{args.prune} days. Their usage is already in {root}")
@@ -406,15 +406,7 @@ def _costs_command(argv: list[str]) -> None:
         if not args.yes and input("Delete them? [y/N] ").strip().lower() != "y":
             print("Nothing deleted")
             return
-        ledger.commit("usage before clearing transcripts", force=True)
-        gone = freed = 0
-        for path, size in found:
-            try:
-                path.unlink()
-            except OSError as e:
-                warning(f"kept {path}: {e.strerror}")
-                continue
-            gone, freed = gone + 1, freed + size
+        gone, freed = ledger.clear(found)
         print(f"{accent('Deleted')} {gone:,} files, {freed / 1e9:.1f} GB")
         return
 
@@ -446,6 +438,11 @@ def _costs_command(argv: list[str]) -> None:
             rest = sum(usd for _, usd in ranking[limit:])
             print(f"  {dollars(rest):>10} {rest / whole if whole else 0:>5.0%}  "
                   f"+{len(ranking) - limit} more")
+    logs = sum(usage_ledger.disk_use(usage_ledger.project_roots()).values())
+    print(f"\n{size_text(logs)} Claude's logs, "
+          f"{short_path(get_claude_config_home() / 'projects')}\n"
+          f"{size_text(usage_ledger.disk_use([root])['chats'])} usage log, "
+          f"{short_path(root)}")
 
 
 def _unclaimed_command(argv: list[str]) -> None:

@@ -316,6 +316,32 @@ class TestPrune:
         assert json.loads(capsys.readouterr().out) == []
 
 
+class TestDisk:
+    def test_sizes_by_kind(self, world):
+        world.write("aaa.jsonl", "x" * 100)
+        world.write("aaa/subagents/agent-1.jsonl", "x" * 20)
+        world.write("aaa/tool-results/out.txt", "x" * 3)
+        assert usage_ledger.disk_use([world.projects]) == {
+            "chats": 100, "subagents": 20, "tools": 3,
+        }
+
+    def test_the_sweep_process_reports_them_and_drops_the_old_cache(
+        self, world, monkeypatch, capsys
+    ):
+        monkeypatch.setattr(usage_ledger, "project_roots", lambda: [world.projects])
+        monkeypatch.setattr(os, "nice", lambda _n: 0, raising=False)
+        stale = world.log.parent / "cache" / "lifetime.json"
+        stale.parent.mkdir()
+        stale.write_text("{}")
+        old = world.write("aaa/subagents/agent-1.jsonl", request("m1"))
+        TestPrune._age(old, 9)
+        assert usage_ledger.main([str(world.log)]) == 0
+        line = capsys.readouterr().out.splitlines()[-1]
+        disk = json.loads(line.removeprefix("disk "))
+        assert disk["old_files"] == 1 and disk["old_bytes"] == old.stat().st_size
+        assert disk["log"] > 0 and not stale.exists() and old.exists()
+
+
 class TestGit:
     def test_one_commit_a_day_unless_forced(self, world):
         world.write("aaa.jsonl", request("m1"))

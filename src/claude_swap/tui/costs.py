@@ -6,6 +6,7 @@ at the API's list price on the day it was done.
 
 from __future__ import annotations
 
+import json
 import math
 import subprocess
 import sys
@@ -23,7 +24,9 @@ from textual.widgets import Footer, Input, OptionList, Static
 
 from claude_swap import usage_ledger
 from claude_swap.brief import NARROW_BELOW
+from claude_swap.paths import get_claude_config_home
 from claude_swap.pricing import PRICES, model_label, successor
+from claude_swap.tui.modals import ConfirmModal
 from claude_swap.tui.theme import Palette
 
 #: How often the log is brought up to date while a screen is open.
@@ -43,6 +46,8 @@ _HUES = (
     ("#9887ef", "#6a4ce2"), ("#eb6263", "#ec4647"),
 )
 _OTHER = "other"
+#: Old logs worth interrupting for, once.
+_OFFER_BYTES = 1_000_000_000
 _AXIS_W = 8
 
 
@@ -62,6 +67,8 @@ class CostFeed:
         self.version = 0
         #: Share read by a sweep long enough to be worth showing, else None.
         self.progress: float | None = None
+        #: Sizes from the last sweep; see ``usage_ledger.main``.
+        self.disk: dict[str, int] = {}
         self._stamp = 0.0
         self._thread: threading.Thread | None = None
 
@@ -95,6 +102,9 @@ class CostFeed:
             )
             for line in sweep.stdout or ():
                 now = time.monotonic()
+                if line.startswith("disk "):
+                    self.disk = json.loads(line[5:])
+                    continue
                 try:
                     self.progress = float(line) if now - started > 3 else None
                 except ValueError:
@@ -108,6 +118,16 @@ class CostFeed:
         self.progress = None
         self._publish(root)
         self._stamp = time.monotonic()
+
+    def clear_old(self) -> tuple[int, int]:
+        """Delete counted subagent transcripts and tool output; slow."""
+        ledger = usage_ledger.UsageLedger(self.root)
+        gone = ledger.clear(ledger.prunable(
+            usage_ledger.project_roots(), usage_ledger.KEEP_DAYS * 86400.0
+        ))
+        self.disk = {**self.disk, "old_files": 0, "old_bytes": 0}
+        self._stamp = 0.0  # measure again
+        return gone
 
     def _publish(self, root: Path) -> None:
         rows = usage_ledger.load_rows(root)
@@ -172,11 +192,66 @@ def dollars(usd: float) -> str:
     return f"${usd:,.0f}" if usd >= 10 or usd == 0 else f"${usd:,.2f}"
 
 
+def size_text(size: float) -> str:
+    for unit, name in ((1e9, "GB"), (1e6, "MB"), (1e3, "KB")):
+        if size >= unit:
+            return f"{size / unit:.{1 if unit == 1e9 else 0}f} {name}"
+    return f"{size:.0f} B"
+
+
+def short_path(path: Path) -> str:
+    """The path with ``~`` for the home folder, which also names the user."""
+    try:
+        return f"~/{path.relative_to(Path.home())}"
+    except ValueError:
+        return str(path)
+
+
+def disk_text(disk: dict[str, int], root: Path | None, narrow: bool,
+              colours: Palette) -> Text:
+    """Where the logs are, how big, and what can go."""
+    text = Text(no_wrap=True, overflow="ellipsis")
+    if not disk or root is None:
+        text.append(
+            "Reading Claude's logs once to build the usage log…", style=colours.track
+        )
+        return text
+    kinds = (("chats", "chats"), ("subagents", "subagents"), ("tools", "tool output"))
+    total = sum(disk[key] for key, _ in kinds)
+    text.append("Claude's logs  ", style=colours.muted)
+    text.append(f"{size_text(total)}", style=colours.foreground)
+    text.append(
+        f"  {short_path(get_claude_config_home() / 'projects')}", style=colours.track
+    )
+    if not narrow:
+        text.append("  (" + " · ".join(
+            f"{name} {size_text(disk[key])}" for key, name in kinds
+        ) + ")", style=colours.track)
+    if disk["old_bytes"]:
+        text.append("\n" if narrow else "  ")
+        text.append(f"x: clear {size_text(disk['old_bytes'])}", style=colours.sev_warn)
+        text.append(
+            f" older than {usage_ledger.KEEP_DAYS} days", style=colours.track
+        )
+    text.append("\nUsage log      ", style=colours.muted)
+    text.append(f"{size_text(disk['log'])}", style=colours.foreground)
+    text.append(f"  {short_path(root)}", style=colours.track)
+    if not narrow:
+        text.append("  (every cost shown here; keep it)", style=colours.track)
+    return text
+
+
 def _tokens(count: float) -> str:
     for size, unit in ((1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "K")):
         if count >= size:
             return f"{count / size:.1f}{unit}"
     return f"{count:.0f}"
+
+
+def _heading(repo: str | None, hide: bool) -> str:
+    if repo is None:
+        return "all repos"
+    return short_repo(repo) if hide else repo
 
 
 def _rate_leaves(rows: list[dict], today: bool) -> list[tuple[str, str]]:
@@ -203,18 +278,18 @@ def _rates(rates) -> str:
 
 def detail_text(
     rows: list[dict], repo: str | None, width: int, colours: Palette,
-    *, today: bool = False,
+    *, today: bool = False, hide: bool = False,
 ) -> Text:
     """One repo's spend as a folder tree: models, months, sessions, who ran it.
 
     ``today`` says the rows are at today's price, so each model is shown with
-    the one it was costed on.
+    the one it was costed on. ``hide`` leaves out the owner and session names.
     """
     whole = sum(row["usd"] for row in rows)
     rows = [row for row in rows if repo is None or row["repo"] == repo]
     usd = sum(row["usd"] for row in rows)
     text = Text(no_wrap=True, overflow="ellipsis")
-    text.append(repo or "all repos", style=f"bold {colours.foreground}")
+    text.append(_heading(repo, hide), style=f"bold {colours.foreground}")
     text.append(f"   {dollars(usd)}", style=f"bold {colours.sev_ok}")
     if repo is not None and whole:
         text.append(f"   {usd / whole:.1%}", style=colours.muted)
@@ -239,8 +314,9 @@ def detail_text(
                     usage_ledger.ranked(rows, "model")]),
         ("months", sorted(((name, cost) for name, cost, *_ in
                            usage_ledger.ranked(rows, "month")), reverse=True)),
-        ("sessions", [(name, cost) for name, cost, *_ in
-                      usage_ledger.ranked(rows, "session")]),
+        ("sessions", [(f"session {rank}" if hide else name, cost)
+                      for rank, (name, cost, *_) in
+                      enumerate(usage_ledger.ranked(rows, "session"), 1)]),
         ("run by", [(agent[name], cost) for name, cost, *_ in
                     usage_ledger.ranked(rows, "agent")]),
     ]
@@ -308,12 +384,12 @@ def _tick(top: float) -> float:
 
 def daily_text(
     rows: list[dict], repo: str | None, width: int, height: int,
-    colours: Palette, hues: dict[str, str],
+    colours: Palette, hues: dict[str, str], *, hide: bool = False,
 ) -> Text:
     """USD per day as stacked columns, one colour per model."""
     rows = [row for row in rows if repo is None or row["repo"] == repo]
     text = Text(no_wrap=True, overflow="ellipsis")
-    text.append(repo or "all repos", style=f"bold {colours.foreground}")
+    text.append(_heading(repo, hide), style=f"bold {colours.foreground}")
     text.append(
         f"   {dollars(sum(row['usd'] for row in rows))}", style=f"bold {colours.sev_ok}"
     )
@@ -407,6 +483,8 @@ class CostsScreen(Screen):
         Binding("slash", "search", "Search"),
         Binding("s", "sort", "Sort"),
         Binding("p", "price", "Then / now"),
+        Binding("e", "names", "Hide names"),
+        Binding("x", "clear", "Clear old logs"),
         Binding("left", "period(-1)", "Period"),
         Binding("right", "period(1)", "Period", show=False),
         Binding("space", "more", "Scroll"),
@@ -430,6 +508,7 @@ class CostsScreen(Screen):
                 yield OptionList(id="costs-repos")
             with VerticalScroll(id="costs-detail", can_focus=False):
                 yield Static("", id="costs-tree")
+        yield Static("", id="costs-disk")
         yield Footer()
 
     def on_mount(self) -> None:
@@ -450,6 +529,55 @@ class CostsScreen(Screen):
     def action_price(self) -> None:
         self._today = not self._today
         self._refresh_all()
+
+    def action_clear(self) -> None:
+        """Offer to delete the old logs whose cost is in the usage log."""
+        size, files = feed.disk.get("old_bytes", 0), feed.disk.get("old_files", 0)
+        if not size:
+            self.notify("Nothing old to clear")
+            return
+        self.app.push_screen(
+            ConfirmModal(
+                f"Delete {files:,} old log files, {size_text(size)}?\n\n"
+                "These are subagent transcripts and saved tool output untouched "
+                f"for {usage_ledger.KEEP_DAYS} days. Their cost is already in the "
+                "usage log. Your main chats stay, so --resume still works.\n\n"
+                "This cannot be undone.",
+                title="Clear old logs",
+                yes_label="Delete",
+            ),
+            self._clear,
+        )
+
+    def _clear(self, confirmed: bool | None) -> None:
+        if not confirmed:
+            return
+
+        def work() -> None:
+            gone, freed = feed.clear_old()
+            self.app.call_from_thread(
+                self.app.notify, f"Deleted {gone:,} files, {size_text(freed)}"
+            )
+
+        self.run_worker(work, thread=True, exclusive=True, group="clear")
+
+    def _offer_once(self) -> None:
+        """The first time there is a lot to clear, ask without being asked."""
+        if feed.disk.get("old_bytes", 0) < _OFFER_BYTES or feed.root is None:
+            return
+        offered = feed.root.parent / "cache" / "log-cleanup-offered"
+        if self.app.screen is not self or offered.exists():
+            return
+        try:
+            offered.parent.mkdir(parents=True, exist_ok=True)
+            offered.touch()
+        except OSError:
+            return  # unable to remember it, so never nag
+        self.action_clear()
+
+    def action_names(self) -> None:
+        self.app.toggle_names()
+        self._show_detail()
 
     def action_daily(self) -> None:
         self._daily = not self._daily
@@ -525,6 +653,10 @@ class CostsScreen(Screen):
         title.append(f"  sorted by {SORTS[self._sort]}", style=colours.muted)
         title.append("  not a bill", style=colours.track)
         self.query_one("#costs-title", Static).update(title)
+        self.query_one("#costs-disk", Static).update(disk_text(
+            feed.disk, feed.root, self.has_class("narrow"), colours
+        ))
+        self._offer_once()
         drawn = (
             feed.version, self._period, self.app.theme,
             self._today, self._sort, self._search,
@@ -582,10 +714,11 @@ class CostsScreen(Screen):
         if self._daily:
             text = daily_text(
                 self._rows(), self._chosen(), width, pane.content_size.height or 24,
-                colours, model_hues(feed.rows, theme.dark),
+                colours, model_hues(feed.rows, theme.dark), hide=self.app.hide_names,
             )
         else:
             text = detail_text(
-                self._rows(), self._chosen(), width, colours, today=self._today
+                self._rows(), self._chosen(), width, colours,
+                today=self._today, hide=self.app.hide_names,
             )
         tree.update(text)

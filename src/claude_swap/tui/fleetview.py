@@ -314,6 +314,7 @@ class FleetScreen(Screen):
         Binding("f", "refresh_usage", "Fetch now"),
         Binding("c", "costs", "Costs"),
         Binding("i", "toggle_idle", "Show idle"),
+        Binding("e", "toggle_names", "Hide names"),
         Binding("h", "toggle_status", "Hide log"),
         Binding("m", "toggle_usage", "Hide usage"),
         Binding("q", "app.quit", "Quit"),
@@ -808,6 +809,22 @@ class FleetScreen(Screen):
         """Every repo's spend, and what the highlighted one is made of."""
         self.app.push_screen(CostsScreen())
 
+    def action_toggle_names(self) -> None:
+        self.app.toggle_names()
+        self._display_tick()
+
+    def _who(self, account) -> tuple[str, str | None]:
+        """``(email, alias)``, or a stand-in while names are hidden."""
+        if self.app.hide_names:
+            return f"account {account.number}", None
+        return account.email, account.alias
+
+    def _session_names(self, rows) -> dict[str, str]:
+        names = [name for name, *_rest in rows]
+        if self.app.hide_names:
+            return {name: f"session {i}" for i, name in enumerate(names, 1)}
+        return {name: name for name in names}
+
     def action_toggle_idle(self) -> None:
         self._show_idle = not self._show_idle
         self._display_tick()
@@ -1044,7 +1061,7 @@ class FleetScreen(Screen):
                 else palette.muted
             )
             text.append(f"{data.clock_stamp()}  ", style=palette.track)
-            text.append(self._latest.human(), style=style)
+            text.append(self.app.without_names(self._latest.human()), style=style)
         elif self._note:
             text.append(self._note, style=palette.muted)
         else:
@@ -1094,8 +1111,8 @@ class FleetScreen(Screen):
         return fleet.order_segments([
             fleet.segment_for(
                 number=account.number,
-                email=account.email,
-                alias=account.alias,
+                email=self._who(account)[0],
+                alias=self._who(account)[1],
                 usage=self._live_usage(account, now),
                 models=models,
                 now=now,
@@ -1200,8 +1217,10 @@ class FleetScreen(Screen):
         limit = self._settings.threshold if self._settings else 100.0
         if active is not None:
             usage = self._live_usage(active, time.time())
+            email, alias = self._who(active)
             text.append(
-                f"{active.number} {active.alias or active.email.split('@', 1)[0]}",
+                email if self.app.hide_names
+                else f"{active.number} {alias or email.split('@', 1)[0]}",
                 style=f"bold {palette.foreground}",
             )
             for name, pct, _ in oauth.relevant_windows(usage, ("all",)):
@@ -1448,7 +1467,8 @@ class FleetScreen(Screen):
             return []
         built = [
             fleet.window_segment(
-                number=account.number, email=account.email, alias=account.alias,
+                number=account.number,
+                email=self._who(account)[0], alias=self._who(account)[1],
                 usage=self._live_usage(account, now), label=label,
                 # The DECLARED set: a row exists for every window the user
                 # asked to care about. WHETHER IT GATES is a separate fact,
@@ -2000,7 +2020,8 @@ class FleetScreen(Screen):
         return [
             reset_plan.PlanAccount(
                 number=account.number,
-                label=account.alias or account.email,
+                label="••••" if self.app.hide_names
+                else account.alias or account.email,
                 usage=self._live_usage(account, now),
                 is_active=account.is_active,
                 disabled=account.disabled,
@@ -2288,8 +2309,11 @@ class FleetScreen(Screen):
                 f"{account.number}: ",
                 style=f"bold {palette.accent}" if cursor else palette.foreground,
             )
-            text.append(account.email, style=palette.foreground)
-            text.append(f" [{account.display_tag}]", style=palette.muted)
+            if self.app.hide_names:
+                text.append("••••", style=palette.muted)
+            else:
+                text.append(account.email, style=palette.foreground)
+                text.append(f" [{account.display_tag}]", style=palette.muted)
             if account.is_active:
                 text.append("  (active)", style=f"bold {palette.accent}")
             advice = plan.by_number.get(str(account.number))
@@ -2453,7 +2477,8 @@ class FleetScreen(Screen):
             text.append(
                 dollars(sum(usd for _, usd, *_ in models)), style=palette.sev_ok
             )
-        width = max((len(name) for name, *_rest in rows), default=0)
+        shown = self._session_names(rows)
+        width = max((len(name) for name in shown.values()), default=0)
         for name, status, project, _real, model_field in rows:
             model, _, live = model_field.partition("\x00")
             working = status == "busy"
@@ -2468,7 +2493,7 @@ class FleetScreen(Screen):
             else:
                 text.append("· ", style=palette.track)
             text.append(
-                f"{name:<{width}}  ",
+                f"{shown[name]:<{width}}  ",
                 style=palette.foreground if working else palette.muted,
             )
             text.append(
@@ -2482,7 +2507,8 @@ class FleetScreen(Screen):
                 f"  {model:<10}",
                 style=palette.accent if live else palette.track,
             )
-            text.append(f"  {project}", style=palette.track)
+            if not self.app.hide_names:
+                text.append(f"  {project}", style=palette.track)
             if name in spent:  # its own, subagents included
                 text.append(f"  {dollars(spent[name][0])}", style=palette.muted)
         if hidden:
@@ -2502,7 +2528,7 @@ class FleetScreen(Screen):
         spinner = _SPINNER[(self._ticks // 2) % len(_SPINNER)]
         for name, _status, _project, _real, model_field in working[:_NARROW_SESSIONS]:
             text.append(f"\n{spinner} ", style=palette.accent)
-            text.append(name, style=palette.foreground)
+            text.append(self._session_names(working)[name], style=palette.foreground)
             model = model_field.partition("\x00")[0]
             if model:
                 text.append(f"  {model}", style=palette.track)

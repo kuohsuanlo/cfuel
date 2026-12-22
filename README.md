@@ -223,16 +223,25 @@ not have yet borrows the nearest one in its family until it does. **It is not a
 bill**: a
 subscription is flat.
 
-#### The usage log
+#### Where the logs are, and clearing them
 
-The numbers live in `~/.local/share/claude-swap/usage-log/`, one text file per
-day, in a git repository of its own that is committed daily and **never pushed**
-(it holds session names). The costs outlive Claude Code's transcripts.
+The bottom of the costs screen names both places and what they take on disk:
 
-`cfuel costs --prune [DAYS]` deletes subagent transcripts and saved tool output
-untouched for 7 days (or DAYS), and only once they are in the log. **Main
-conversations are always kept**, so `--resume` is unaffected. There is no undo,
-so it asks first.
+| | Where | What |
+| --- | --- | --- |
+| Claude's logs | `~/.claude/projects` | Claude Code's own transcripts; large |
+| Usage log | `~/.local/share/claude-swap/usage-log` | what cfuel keeps of them; tens of MB |
+
+The first run reads all of Claude's logs once and condenses them into the usage
+log: one text file per day, in a git repository of its own that is committed
+daily and **never pushed** (it holds session names). That takes minutes on a big
+history; afterwards only what is new is read.
+
+The old files can then go. The costs screen offers once when there is over 1 GB
+to clear; later it is `x`, or `cfuel costs --prune [DAYS]`. Only subagent
+transcripts and saved tool output untouched for 7 days are deleted, and only once
+counted. **Main conversations are always kept**, so `--resume` is unaffected.
+There is no undo, so it always asks.
 
 ### ⑪ Keys
 
@@ -247,6 +256,8 @@ so it asks first.
 | `c` | Open the costs screen (per repo, per model) |
 | `f` | Fetch every account's usage now |
 | `i` | Show / hide idle sessions |
+| `x` | (costs screen) Clear old logs; asks first |
+| `e` | Hide / show emails, account names and session names (costs screen too; kept after a restart) |
 | `m` | Hide the token and cost figures |
 | `q` | Quit |
 

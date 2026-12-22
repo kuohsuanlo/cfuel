@@ -8,6 +8,7 @@ loop never touches file locks, keychain subprocesses, or the network.
 
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import replace
 from functools import partial
@@ -28,6 +29,10 @@ from claude_swap.tui.fleetview import FleetScreen
 from claude_swap.tui.data import ActionResult, SnapshotSource, format_duration, run_action
 from claude_swap.tui.modals import AddTokenModal, ConfirmModal, OutputModal, TokenForm
 from claude_swap.tui.theme import CSWAP_DARK, CSWAP_LIGHT
+
+
+#: An address in a message, with the brackets it usually sits in.
+_EMAIL = re.compile(r" ?\([^()\s]+@[^()\s]+\)|[\w.+-]+@[\w.-]+")
 
 
 class CswapApp(App):
@@ -80,9 +85,27 @@ class CswapApp(App):
         except Exception:
             self.threshold_pct = None
         try:
-            self._theme_name = load_ui_settings(switcher.backup_dir).theme
+            ui = load_ui_settings(switcher.backup_dir)
+            self._theme_name, self.hide_names = ui.theme, ui.hide_names
         except Exception:
-            self._theme_name = "auto"
+            self._theme_name, self.hide_names = "auto", False
+
+    def without_names(self, message: str) -> str:
+        """``message`` as it may be shown: no addresses while names are hidden."""
+        return _EMAIL.sub("", message) if self.hide_names else message
+
+    def notify(self, message: str, **options) -> None:
+        super().notify(self.without_names(message), **options)
+
+    def toggle_names(self) -> None:
+        """Hide or show emails, account names and session names."""
+        self.hide_names = not self.hide_names
+        try:
+            set_setting(
+                self.switcher.backup_dir, "ui.hideNames", str(self.hide_names).lower()
+            )
+        except Exception:
+            pass  # still in force on this screen; only the restart forgets it
 
     def on_mount(self) -> None:
         self.register_theme(CSWAP_DARK)
@@ -272,20 +295,24 @@ class CswapApp(App):
         self.busy = False
         self.request_refresh()
         if not result.ok:
-            self.push_screen(OutputModal(f"{label} — failed", result.output))
+            self.push_screen(OutputModal(
+                f"{label} — failed", self.without_names(result.output)
+            ))
             return
         payload = result.payload or {}
         if "switched" in payload:
             if payload.get("switched"):
                 to = payload.get("to") or {}
-                target = to.get("email") or f"account {to.get('number')}"
+                target = f"account {to.get('number')}"
+                if not self.hide_names:
+                    target = to.get("email") or target
                 self.notify(f"Switched to {target}", title="Switch")
             else:
                 reason = str(payload.get("reason") or "no switch performed")
                 self.notify(reason, title="No switch", severity="warning")
             return
         if show_output and result.output.strip():
-            self.push_screen(OutputModal(label, result.output))
+            self.push_screen(OutputModal(label, self.without_names(result.output)))
         elif result.first_line:
             self.notify(result.first_line)
 

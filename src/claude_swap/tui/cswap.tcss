@@ -336,7 +336,17 @@ AddTokenModal Input {
     height: auto;
 }
 
+#costs-disk {
+    height: auto;
+    padding: 0 2;
+    border-top: solid $panel;
+}
+
 /* A phone: the list above, the tree below. */
+.narrow #costs-disk {
+    padding: 0 1;
+}
+
 .narrow #costs-title {
     height: 1;
     padding: 0 1;

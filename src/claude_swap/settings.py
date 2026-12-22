@@ -111,9 +111,12 @@ class AutoSwitchSettings:
 @dataclass(frozen=True)
 class UiSettings:
     """Appearance preferences (``ui`` section). ``theme`` selects the TUI/CLI
-    color theme; ``auto`` follows terminal-background detection."""
+    color theme; ``auto`` follows terminal-background detection.
+    ``hide_names`` is kept across runs so that a screen being shared does not
+    show the names again after a restart."""
 
     theme: str = "auto"
+    hide_names: bool = False
 
 
 _SECTION_DEFAULT_SOURCES = {"autoswitch": AutoSwitchSettings, "ui": UiSettings}
@@ -209,6 +212,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "ui", "theme", "theme", "choice", choices=("dark", "light", "auto"),
             help="Color theme; auto follows the terminal background",
+        ),
+        SettingSpec(
+            "ui", "hideNames", "hide_names", "bool",
+            help="Hide emails, account names and session names on the cfuel screen",
         ),
     )
 }
@@ -340,14 +347,15 @@ def load_ui_settings(backup_root: Path) -> UiSettings:
     default = UiSettings()
     if not isinstance(section, dict):
         return default
+    hide_names = section.get("hideNames") is True
     theme = section.get("theme", default.theme)
     if theme not in SETTING_SPECS["ui.theme"].choices:
         _logger.warning(
             "settings.json: unsupported ui.theme %r; using %r",
             theme, default.theme,
         )
-        return default
-    return UiSettings(theme=theme)
+        theme = default.theme
+    return UiSettings(theme=theme, hide_names=hide_names)
 
 
 def save_settings(backup_root: Path, settings: AutoSwitchSettings) -> None:

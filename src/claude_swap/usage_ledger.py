@@ -52,6 +52,8 @@ _PARALLEL_BYTES = 1_000_000_000
 _FLUSH_S = 20.0
 _EDIT_TOOLS = frozenset({"Edit", "Write", "NotebookEdit"})
 _EDIT_WEIGHT = 5
+#: How long subagent transcripts and tool output are left alone by default.
+KEEP_DAYS = 7
 _BRANCH = re.compile(r" \(Branch(?: \d+)?\)$")
 
 #: ``(id, day, model, version, repo or None, five token counts)``.
@@ -536,6 +538,35 @@ class UsageLedger:
                     out.append((path, stat.st_size))
         return out
 
+    def clear(self, found: list[tuple[Path, int]]) -> tuple[int, int]:
+        """Delete what ``prunable`` found; returns ``(files, bytes)`` gone."""
+        self.commit("usage before clearing transcripts", force=True)
+        gone = freed = 0
+        for path, size in found:
+            try:
+                path.unlink()
+            except OSError:
+                continue
+            gone, freed = gone + 1, freed + size
+        return gone, freed
+
+
+def disk_use(projects: Iterable[Path]) -> dict[str, int]:
+    """Bytes of Claude Code's own logs: ``chats``, ``subagents``, ``tools``."""
+    use = {"chats": 0, "subagents": 0, "tools": 0}
+    for project in projects:
+        for folder, _, names in os.walk(project):
+            parts = Path(folder).relative_to(project).parts
+            kind = {"subagents": "subagents", "tool-results": "tools"}.get(
+                parts[2] if len(parts) > 2 else "", "chats"
+            )
+            for name in names:
+                try:
+                    use[kind] += os.lstat(os.path.join(folder, name)).st_size
+                except OSError:
+                    continue
+    return use
+
 
 def _read_all(files: list[_File], jobs: int) -> Iterator[_Read]:
     files = sorted(files, key=lambda file: file.at - file.size)
@@ -658,6 +689,15 @@ def main(argv: list[str] | None = None) -> int:
         project_roots(), on_progress=lambda share: print(f"{share:.4f}", flush=True)
     ):
         ledger.commit(f"usage up to {time.strftime('%Y-%m-%d %H:%M')}")
+        # The running totals this log replaced.
+        (args.root.parent / "cache" / "lifetime.json").unlink(missing_ok=True)
+    roots = project_roots()
+    old = ledger.prunable(roots, KEEP_DAYS * 86400.0)
+    print("disk " + json.dumps({
+        **disk_use(roots),
+        "old_files": len(old), "old_bytes": sum(size for _, size in old),
+        "log": disk_use([args.root])["chats"],
+    }), flush=True)
     return 0
 
 
