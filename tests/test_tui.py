@@ -3994,7 +3994,7 @@ class TestHideNames:
             make_account(2, email="second@example.com", alias="workbox"),
         ]
         secrets = ("first.person", "second", "example.com", "workbox", "@",
-                   "secret-chat", "secret-folder", "someone")
+                   "secret-chat", "secret-folder", "someone", "secret-repo")
         app = _fleet_app(FakeSwitcher(accounts, tmp_path))
         async with app.run_test(size=size) as pilot:
             await settle(pilot)
@@ -4005,7 +4005,7 @@ class TestHideNames:
             app.screen._latest = SimpleNamespace(
                 kind="switch", human=lambda: "switched to Account-2 (second@example.com)"
             )
-            costs.feed.rows = [_cost_row("someone/tool", 5.0, session="secret-chat")]
+            costs.feed.rows = [_cost_row("someone/secret-repo", 5.0, session="secret-chat")]
             costs.feed.version += 1
             app.screen._display_tick()
             await pilot.pause()
@@ -4030,12 +4030,12 @@ class TestHideNames:
                 shown = self._screen(app) + str(
                     app.screen.query_one("#costs-tree").render()
                 )
-                assert "tool" in shown
+                assert "project 1" in shown
                 for secret in secrets:
                     assert secret not in shown, secret
             await pilot.press("d", "e", "down")
             await pilot.pause()
-            assert "someone/tool" in str(app.screen.query_one("#costs-tree").render())
+            assert "someone/secret-repo" in str(app.screen.query_one("#costs-tree").render())
 
     async def test_it_stays_hidden_after_a_restart(self, tmp_path, fake_fleet_engine):
         fake = FakeSwitcher(

@@ -248,10 +248,21 @@ def _tokens(count: float) -> str:
     return f"{count:.0f}"
 
 
-def _heading(repo: str | None, hide: bool) -> str:
+def stand_ins(rows: list[dict]) -> dict[str, str]:
+    """``project 1`` and so on for every repo, by cost over the whole log.
+
+    From the whole log so that a project keeps its number in every period.
+    """
+    return {
+        repo: f"project {rank}"
+        for rank, (repo, *_) in enumerate(usage_ledger.ranked(rows, "repo"), 1)
+    }
+
+
+def _heading(repo: str | None, hidden: dict[str, str] | None) -> str:
     if repo is None:
         return "all repos"
-    return short_repo(repo) if hide else repo
+    return hidden.get(repo, "project") if hidden else repo
 
 
 def _rate_leaves(rows: list[dict], today: bool) -> list[tuple[str, str]]:
@@ -278,18 +289,19 @@ def _rates(rates) -> str:
 
 def detail_text(
     rows: list[dict], repo: str | None, width: int, colours: Palette,
-    *, today: bool = False, hide: bool = False,
+    *, today: bool = False, hidden: dict[str, str] | None = None,
 ) -> Text:
     """One repo's spend as a folder tree: models, months, sessions, who ran it.
 
     ``today`` says the rows are at today's price, so each model is shown with
-    the one it was costed on. ``hide`` leaves out the owner and session names.
+    the one it was costed on. ``hidden`` (see ``stand_ins``) is given when no
+    project or session may be named.
     """
     whole = sum(row["usd"] for row in rows)
     rows = [row for row in rows if repo is None or row["repo"] == repo]
     usd = sum(row["usd"] for row in rows)
     text = Text(no_wrap=True, overflow="ellipsis")
-    text.append(_heading(repo, hide), style=f"bold {colours.foreground}")
+    text.append(_heading(repo, hidden), style=f"bold {colours.foreground}")
     text.append(f"   {dollars(usd)}", style=f"bold {colours.sev_ok}")
     if repo is not None and whole:
         text.append(f"   {usd / whole:.1%}", style=colours.muted)
@@ -314,7 +326,7 @@ def detail_text(
                     usage_ledger.ranked(rows, "model")]),
         ("months", sorted(((name, cost) for name, cost, *_ in
                            usage_ledger.ranked(rows, "month")), reverse=True)),
-        ("sessions", [(f"session {rank}" if hide else name, cost)
+        ("sessions", [(f"session {rank}" if hidden else name, cost)
                       for rank, (name, cost, *_) in
                       enumerate(usage_ledger.ranked(rows, "session"), 1)]),
         ("run by", [(agent[name], cost) for name, cost, *_ in
@@ -384,12 +396,12 @@ def _tick(top: float) -> float:
 
 def daily_text(
     rows: list[dict], repo: str | None, width: int, height: int,
-    colours: Palette, hues: dict[str, str], *, hide: bool = False,
+    colours: Palette, hues: dict[str, str], *, hidden: dict[str, str] | None = None,
 ) -> Text:
     """USD per day as stacked columns, one colour per model."""
     rows = [row for row in rows if repo is None or row["repo"] == repo]
     text = Text(no_wrap=True, overflow="ellipsis")
-    text.append(_heading(repo, hide), style=f"bold {colours.foreground}")
+    text.append(_heading(repo, hidden), style=f"bold {colours.foreground}")
     text.append(
         f"   {dollars(sum(row['usd'] for row in rows))}", style=f"bold {colours.sev_ok}"
     )
@@ -577,7 +589,10 @@ class CostsScreen(Screen):
 
     def action_names(self) -> None:
         self.app.toggle_names()
-        self._show_detail()
+        self._refresh_all()
+
+    def _hidden(self) -> dict[str, str] | None:
+        return stand_ins(feed.rows) if self.app.hide_names else None
 
     def action_daily(self) -> None:
         self._daily = not self._daily
@@ -659,7 +674,7 @@ class CostsScreen(Screen):
         self._offer_once()
         drawn = (
             feed.version, self._period, self.app.theme,
-            self._today, self._sort, self._search,
+            self._today, self._sort, self._search, self.app.hide_names,
         )
         if drawn != self._drawn:
             self._drawn = drawn
@@ -677,9 +692,12 @@ class CostsScreen(Screen):
             ranking.append((chosen, 0.0))  # idle this period, still picked
         whole = sum(row["usd"] for row in rows)
         width = max(24, listing.content_size.width or 40)
+        hidden = self._hidden()
+        self.query_one(Input).password = hidden is not None
         prompts = []
         for name, usd in [("all repos", whole)] + [
-            (short_repo(repo), usd) for repo, usd in ranking
+            (_heading(repo, hidden) if hidden else short_repo(repo), usd)
+            for repo, usd in ranking
         ]:
             line = Text(no_wrap=True)
             label = Text(name, style=colours.foreground)
@@ -714,11 +732,11 @@ class CostsScreen(Screen):
         if self._daily:
             text = daily_text(
                 self._rows(), self._chosen(), width, pane.content_size.height or 24,
-                colours, model_hues(feed.rows, theme.dark), hide=self.app.hide_names,
+                colours, model_hues(feed.rows, theme.dark), hidden=self._hidden(),
             )
         else:
             text = detail_text(
                 self._rows(), self._chosen(), width, colours,
-                today=self._today, hide=self.app.hide_names,
+                today=self._today, hidden=self._hidden(),
             )
         tree.update(text)

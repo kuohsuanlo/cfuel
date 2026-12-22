@@ -257,7 +257,7 @@ There is no undo, so it always asks.
 | `f` | Fetch every account's usage now |
 | `i` | Show / hide idle sessions |
 | `x` | (costs screen) Clear old logs; asks first |
-| `e` | Hide / show emails, account names and session names (costs screen too; kept after a restart) |
+| `e` | Hide / show emails, account, session and project names (`project 1` on the costs screen; kept after a restart) |
 | `m` | Hide the token and cost figures |
 | `q` | Quit |
 

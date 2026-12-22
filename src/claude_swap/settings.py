@@ -215,7 +215,7 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         ),
         SettingSpec(
             "ui", "hideNames", "hide_names", "bool",
-            help="Hide emails, account names and session names on the cfuel screen",
+            help="Hide emails, account, session and project names on the cfuel screen",
         ),
     )
 }
