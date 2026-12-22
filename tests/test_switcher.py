@@ -6420,7 +6420,7 @@ class TestFormatUsageLines:
 
     def test_scoped_under_limit_has_no_marker(self):
         usage = {"scoped": [{"name": "Fable", "pct": 40.0, "clock": "21:59", "countdown": "3h"}]}
-        lines = _format_usage_lines(usage)[1:]  # [0] is "5h: no limit"
+        lines = _format_usage_lines(usage)
         assert len(lines) == 1
         assert lines[0].startswith("Fable:")
         assert "40%" in lines[0]
@@ -6431,7 +6431,7 @@ class TestFormatUsageLines:
     def test_scoped_without_clock_renders_pct_only(self):
         usage = {"scoped": [{"name": "Fable", "pct": 100.0}]}
         lines = _format_usage_lines(usage)
-        assert lines == ["5h:    no limit", "Fable: 100%  (!)"]
+        assert lines == ["Fable: 100%  (!)"]
 
     def test_countdown_recomputed_from_resets_at_not_cached_strings(self):
         # A measurement served from the store hours after its fetch still
@@ -6507,8 +6507,8 @@ class TestFormatUsageLines:
             "scoped": [{"name": "Fable", "pct": 0.0}],
         }
         lines = _format_usage_lines(usage)
-        assert len(lines) == 3  # 5h no limit, 7d, Fable — no extra row
-        assert lines[1].endswith("  · 1 resets (expires in 119 day)")
+        assert len(lines) == 2  # 7d, Fable — no extra row
+        assert lines[0].endswith("  · 1 resets (expires in 119 day)")
 
     def test_several_expiries_list_each_day_soonest_first(self):
         usage = {
@@ -6525,9 +6525,9 @@ class TestFormatUsageLines:
             "scoped": [{"name": "Fable", "pct": 0.0}],
         }
         lines = _format_usage_lines(usage)
-        assert "·" not in lines[1]  # no general resets: nothing on the 7d line
-        assert lines[2].startswith("Fable:")
-        assert lines[2].endswith("  · 1 resets (expires in 119 day)")
+        assert "·" not in lines[0]  # no general resets: nothing on the 7d line
+        assert lines[1].startswith("Fable:")
+        assert lines[1].endswith("  · 1 resets (expires in 119 day)")
 
     def test_fable_resets_without_a_fable_line_stay_on_weekly_named(self):
         usage = {
@@ -6542,19 +6542,16 @@ class TestFormatUsageLines:
             "resets": {"left": 0, "expires": []},
             "fable_resets": {"left": 0, "expires": []},
         })
-        assert lines == ["5h: no limit", "7d:   1%"]
+        assert lines == ["7d:   1%"]
 
     def test_older_single_expiry_shape_still_reads(self):
         usage = {"seven_day": {"pct": 1.0}, "resets": {"left": 1, "expires_at": self._in_days(119)}}
         assert _format_usage_lines(usage)[-1].endswith("  · 1 resets (expires in 119 day)")
 
-    def test_missing_five_hour_beside_weekly_reads_no_limit(self):
-        """Plans without a session limit stop sending five_hour; saying so
-        beats a missing line, which reads as "not fetched"."""
+    def test_a_plan_without_a_session_limit_has_no_5h_line(self):
         usage = {"seven_day": {"pct": 27.0}, "scoped": [{"name": "Fable", "pct": 0.0}]}
         lines = _format_usage_lines(usage)
-        assert lines[0] == "5h:    no limit"
-        assert lines[1].startswith("7d:")
+        assert [line.split(":")[0] for line in lines] == ["7d", "Fable"]
 
     def test_no_scoped_key_renders_only_standard_windows(self):
         usage = {"five_hour": {"pct": 7.0}, "seven_day": {"pct": 72.0}}

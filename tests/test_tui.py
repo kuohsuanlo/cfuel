@@ -2003,7 +2003,7 @@ class TestFleetScreen:
         self, tmp_path, fake_fleet_engine
     ):
         """Plans without a 5h limit: the 5h gauge cannot stop the active
-        account, so it is greyed with the reason, and the others say so."""
+        account, so it is greyed with the reason."""
         fake = FakeSwitcher(
             [
                 make_account(1, active=True, entry=make_entry(None, 28.0)),
@@ -2015,10 +2015,25 @@ class TestFleetScreen:
         async with app.run_test(size=(140, 40)) as pilot:
             await settle(pilot)
             bars = self._text(app, "#fleet-bars")
-            assert "1 no limit" in bars
+            assert "2 40%" in bars and "1 no limit" not in bars
             assert "active account: no 5h limit" in bars
             accounts = self._text(app, "#fleet-accounts")
-            assert "5h:    no limit" in accounts or "5h: no limit" in accounts
+            assert accounts.count("5h:") == 1 and "no limit" not in accounts
+
+    async def test_a_window_nobody_has_is_not_drawn(self, tmp_path, fake_fleet_engine):
+        fake = FakeSwitcher(
+            [
+                make_account(1, active=True, entry=make_entry(None, 28.0)),
+                make_account(2, entry=make_entry(None, 40.0)),
+            ],
+            tmp_path,
+        )
+        app = _fleet_app(fake)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await settle(pilot)
+            for part in ("#fleet-bars", "#fleet-accounts"):
+                assert "7d:" in self._text(app, part)
+                assert "5h" not in self._text(app, part)
 
     async def test_active_account_is_marked_on_the_bar(
         self, tmp_path, fake_fleet_engine

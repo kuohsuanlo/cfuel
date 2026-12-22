@@ -1583,7 +1583,7 @@ class FleetScreen(Screen):
             if label is None:
                 continue
             row = self._window_segments(label, now)
-            if row or (label == "5h" and self._unlimited_session_numbers()):
+            if row:
                 rows.append((label, row))
         if not rows:
             self.query_one("#fleet-bars", Static).update(
@@ -1597,8 +1597,7 @@ class FleetScreen(Screen):
         width = self._bar_width()
         text = Text(no_wrap=True, overflow="ellipsis")
         label_width = max(len(label) for label, _ in rows)
-        unlimited = self._unlimited_session_numbers()
-        active_unlimited = self._active_number() in unlimited
+        active_unlimited = self._active_number() in self._unlimited_session_numbers()
         colour_of = self._account_colours(segments, palette)
         # Furthest deadline first, soonest last — literally the REVERSE of the
         # colour ranking, read off the same list instead of re-sorted, so the
@@ -1613,21 +1612,12 @@ class FleetScreen(Screen):
         # every row before any is drawn so the column has one width and the
         # three gauges keep a shared left edge — the spectrum only reads as
         # one instrument when the bars start together.
-        runway_text = {
-            label: self._runway_text(label, row) for label, row in rows if row
-        }
+        runway_text = {label: self._runway_text(label, row) for label, row in rows}
         runway_width = max(
             (len(value) for value in runway_text.values() if value), default=0
         )
         for index, (label, row) in enumerate(rows):
             row_start = len(text)
-            if not row:
-                # NO ACCOUNT HAS THIS WINDOW. Kept as a greyed line rather
-                # than dropped, so the gauge does not just vanish unexplained.
-                if index:
-                    text.append("\n")
-                text.append(f"  {label + ':':<{label_width + 1}} no limit", style=palette.track)
-                continue
             row = sorted(row, key=lambda s: order.get(s.number, 0))
             colours = [colour_of.get(seg.number, palette.muted) for seg in row]
             weights = self._account_weights(row)
@@ -1669,14 +1659,11 @@ class FleetScreen(Screen):
             text.append("  ")
             # COUNTDOWNS GIVE WAY BEFORE PERCENTAGES. The list under the
             # gauges repeats every date; the percent is what this one is for.
-            extra = sorted(unlimited, key=lambda n: order.get(n, 0)) if (
-                label == "5h"
-            ) else []
             with_countdown = gutter + width + 3 + sum(
                 len(f"{seg.number} {100 - seg.window_headroom_pct:.0f}%")
                 + len(seg.countdown_text(now)) + 4
                 for seg in row
-            ) + sum(len(n) + 12 for n in extra) <= self._content_width()
+            ) <= self._content_width()
             for position, (segment, colour) in enumerate(zip(row, colours)):
                 if position:
                     text.append(" · ", style=palette.track)
@@ -1692,13 +1679,6 @@ class FleetScreen(Screen):
                 countdown = segment.countdown_text(now) if with_countdown else ""
                 if countdown:
                     text.append(f" {countdown}", style=palette.muted)
-            if label == "5h":
-                # Accounts without a session limit are not in the bar (there
-                # is no 5h tank to draw), but leaving them out of the list
-                # reads as "not measured".
-                for number in extra:
-                    text.append(" · ", style=palette.track)
-                    text.append(f"{number} no limit", style=palette.muted)
             # ▲ BELOW: where quota is being drawn from right now. Two markers
             # rather than one because "what dies first" and "what I am
             # spending" are different questions, and the whole point of the
@@ -1751,10 +1731,6 @@ class FleetScreen(Screen):
         repeated on every gauge they wrapped into six lines apiece.
         """
         text = Text(no_wrap=True, overflow="ellipsis")
-        rows = [(label, row) for label, row in rows if row]
-        if not rows:
-            self.query_one("#fleet-bars", Static).update(text)
-            return
         room = self._content_width()
         label_width = max(len(label) for label, _ in rows)
         runway = {label: self._runway_text(label, row) for label, row in rows}
