@@ -22,10 +22,11 @@ from claude_swap import oauth
 from claude_swap.reset_plan import (
     BURN,
     KEEP,
+    NEGLIGIBLE_PCT,
     PRESS,
     WAIT,
-    Pace,
     PlanAccount,
+    Projection,
     ResetAdvice,
     ResetPlan,
     soonest_reset,
@@ -238,7 +239,8 @@ def plan_lines(
     width: int,
     narrow: bool,
     pct_per_s: float | None = None,
-    speed: Pace | None = None,
+    outlook: Projection | None = None,
+    average_pct_per_s: float | None = None,
 ) -> list[Line]:
     """What to do with the resets, most urgent first; empty without any.
 
@@ -246,7 +248,7 @@ def plan_lines(
     instruction, since the table under it already carries the numbers.
     """
     press, burn, wait = plan.of(PRESS), plan.of(BURN), plan.of(WAIT)
-    if not (press or burn or wait):
+    if not (press or burn or wait or outlook):
         return []
     lines: list[Line] = []
 
@@ -265,7 +267,7 @@ def plan_lines(
         if item.is_active:
             line.append((" type /limit-reset", "accent"))
             if not narrow:
-                line.append((" — refills it here, no switch", "muted"))
+                line.append((" in Claude Code, no switch", "muted"))
         elif not narrow:
             line.append((
                 f"  cfuel run {item.number} → /limit-reset", "accent",
@@ -312,21 +314,15 @@ def plan_lines(
             ))
         lines.append(line)
 
-    after = _after_active(plan, threshold, pct_per_s, narrow)
+    after = _after_active(plan, threshold, pct_per_s, narrow, outlook) if (
+        press or burn or wait
+    ) else []
     if after:
         lines.append([lead("next", "muted"), *after])
-    if speed is not None:
-        tone = "ok" if speed.enough else "warn"
+    if outlook is not None and average_pct_per_s:
         lines.append([
             lead("pace", "muted"),
-            (f"{speed.can_burn:.1f}", tone),
-            (
-                f" of {speed.needed:.1f} needed by "
-                f"{clock_text(speed.by_ts, now=now)}" if narrow else
-                f" accounts' worth burns by {clock_text(speed.by_ts)} at this "
-                f"speed, {speed.needed:.1f} needed to use every reset",
-                "muted",
-            ),
+            *_outlook(outlook, average_pct_per_s, narrow),
         ])
     if not narrow:
         # The burn readout's own gutter, so the two read as one block.
@@ -335,6 +331,43 @@ def plan_lines(
             for index, line in enumerate(lines)
         ]
     return [fit(line, width) for line in lines]
+
+
+def _outlook(outlook: Projection, rate: float, narrow: bool) -> Line:
+    """How much this speed wastes, and the speed that would not.
+
+    The target is given as a speed as well as a multiple: "1% every 385s" is
+    the figure the burn line above is already showing, so reaching it can be
+    checked by looking up one row.
+    """
+    pct = outlook.wasted_pct
+    target = "" if outlook.factor is None else f"{1 / (rate * outlook.factor):.0f}s"
+    if pct <= NEGLIGIBLE_PCT:
+        if narrow:
+            return [("wastes 0%", "ok"), (f" · min 1%/{target}", "muted")]
+        return [
+            ("wastes 0%", "ok"),
+            (" of the next 7 days at this speed (30 min average"
+             f" 1%/{1 / rate:.0f}s) · can slow to 1% every {target}", "muted"),
+        ]
+    tone = "warn" if pct < 15 else "crit"
+    line: Line = [(f"wastes {pct:.0f}%", tone)]
+    if not narrow:
+        line.append((
+            f" of the next 7 days ({outlook.wasted:.0f} of {outlook.budget:.0f}"
+            f" points, 30 min average 1%/{1 / rate:.0f}s)", "muted",
+        ))
+    if outlook.factor is None:
+        line.append((" · no speed saves it all", "muted"))
+        return line
+    line.append((
+        f" → {outlook.factor:.1f}×" if narrow
+        else f" → speed up {outlook.factor:.1f}×", "accent",
+    ))
+    line.append((
+        f" (1%/{target})" if narrow else f" to 1% every {target}", "accent"
+    ))
+    return line
 
 
 def eta_text(
@@ -350,7 +383,8 @@ def eta_text(
 
 
 def _after_active(
-    plan: ResetPlan, threshold: float, pct_per_s: float | None, narrow: bool
+    plan: ResetPlan, threshold: float, pct_per_s: float | None, narrow: bool,
+    outlook: Projection | None,
 ) -> Line:
     """What happens when the active account is spent."""
     active = plan.active
@@ -365,14 +399,35 @@ def _after_active(
         # The narrow burn line right above already says when.
         (f" spent{f' in {eta}' if eta and not narrow else ''} → ", "muted"),
     ]
-    if mine is not None and mine.kind == BURN:
+    if mine is not None and mine.kind == BURN and plan.next_number is None:
         line.append(("/limit-reset", "accent"))
         if not narrow:
-            line.append((" there keeps it going, no switch", "muted"))
-        if plan.next_number:
-            line.append((f", else {plan.next_number}", "muted"))
+            line.append((" there keeps it going", "muted"))
+    elif mine is not None and mine.kind == BURN:
+        target = plan.next_number if narrow else (
+            f"{plan.next_number} {_short(plan.next_label)}"
+        )
+        if outlook is not None and not outlook.should_move:
+            line.append(("/limit-reset", "accent"))
+            line.append((
+                f", else {target}" if narrow
+                else f" there keeps it going, no switch (else {target})", "muted",
+            ))
+        elif outlook is not None:
+            line.append((target, "strong"))
+            line.append((f", then reset {active.number}", "accent"))
             if not narrow:
-                line.append((f" {_short(plan.next_label)}", "muted"))
+                line.append((
+                    f"   (resetting first and staying wastes "
+                    f"{outlook.stay_cost:.0f} points more)", "muted",
+                ))
+        else:
+            # No measured speed to price the choice with: state both.
+            line.append((target, "strong"))
+            line.append((
+                ", or /limit-reset" if narrow
+                else ", or /limit-reset there to stay without a switch", "muted",
+            ))
     elif plan.next_number:
         line.append((f"{plan.next_number} {_short(plan.next_label)}", "strong"))
     else:

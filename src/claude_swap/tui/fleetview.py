@@ -490,6 +490,9 @@ _PET_W = 37
 _PET_GAP = 10
 _PET_GAP_MIN = 2
 
+# How long one replay of the coming week is reused for.
+_OUTLOOK_TTL_S = 5.0
+
 # Working sessions listed by name on a narrow screen before "+N more".
 _NARROW_SESSIONS = 6
 
@@ -545,6 +548,10 @@ class FleetScreen(Screen):
         # Columns the account list occupies, so the pet knows what is left.
         self._list_width = 0
         self._pet_layout: tuple[bool, int] | None = None
+        # (when, 30-minute rate, projection), replayed every few seconds.
+        self._outlook: tuple[
+            float, float | None, reset_plan.Projection | None
+        ] | None = None
 
     def compose(self) -> ComposeResult:
         # The pet sits in its own column on the RIGHT. Below the gauges it
@@ -2123,11 +2130,13 @@ class FleetScreen(Screen):
             text.append(handover)
         target.update(text)
 
-    def _weekly_rate(self, number: str) -> float | None:
+    def _weekly_rate(
+        self, number: str, window_s: float = burn_mod.INSTANT_WINDOW_S
+    ) -> float | None:
         """Measured percent per second of the 7-day window, or None."""
         if self._tracker is None:
             return None
-        rate = self._tracker.estimate(number, "7d").pct_per_s
+        rate = self._tracker.estimate(number, "7d", window_s=window_s).pct_per_s
         return rate if rate and rate > 0 else None
 
     def _narrow_burn(self, active, tokens_per_s: float, palette: Palette) -> Text:
@@ -2170,12 +2179,26 @@ class FleetScreen(Screen):
         ]
 
     def _reset_plan(self, now: float) -> reset_plan.ResetPlan:
-        return reset_plan.build_plan(
-            self._plan_accounts(now),
-            now,
-            threshold=self._settings.threshold if self._settings else 100.0,
-            models=self._models(),
+        accounts = self._plan_accounts(now)
+        limit = self._settings.threshold if self._settings else 100.0
+        plan = reset_plan.build_plan(
+            accounts, now, threshold=limit, models=self._models()
         )
+        # A WEEK IS PROJECTED FROM HALF AN HOUR, not from the last minute: one
+        # long answer would otherwise swing the forecast by tens of percent.
+        # Replayed every few seconds only, since it moves no faster than that.
+        if self._outlook is None or now - self._outlook[0] >= _OUTLOOK_TTL_S:
+            rate = self._weekly_rate(
+                plan.active.number, burn_mod.DEFAULT_WINDOW_S
+            ) if plan.active else None
+            self._outlook = (
+                now, rate,
+                reset_plan.project(accounts, rate, now, threshold=limit),
+            )
+        outlook = self._outlook[2]
+        if outlook is not None and outlook.should_move:
+            plan = reset_plan.move_on(plan)
+        return plan
 
     def _render_plan(
         self, plan: reset_plan.ResetPlan, now: float, palette: Palette
@@ -2195,7 +2218,8 @@ class FleetScreen(Screen):
             width=self._content_width(),
             narrow=self._narrow,
             pct_per_s=rate,
-            speed=reset_plan.pace(plan, rate, now, threshold=limit),
+            outlook=self._outlook[2] if self._outlook else None,
+            average_pct_per_s=self._outlook[1] if self._outlook else None,
         )
         target = self.query_one("#fleet-plan", Static)
         target.display = bool(lines)

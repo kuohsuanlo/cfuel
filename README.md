@@ -144,8 +144,8 @@ limit reset that is about to expire:
 | `PRESS` | Use it now. On the active account type `/limit-reset` in Claude Code, no switch; for another, `cfuel run N` first, or claude.ai → Settings → Usage |
 | `use up` | Burn these first, in this order, then use each one's reset by the date shown |
 | `wait` | Not yet: the window refills by itself before the reset expires |
-| `next` | What happens when the active account is spent |
-| `pace` | How many accounts' worth this speed burns by then, against how many are needed to use every reset |
+| `next` | What happens when the active account is spent. When resetting it and staying would leave others too little time, it says to move first and reset it from behind |
+| `pace` | What share of the next 7 days' budget is wasted if the last 30 minutes' speed is held around the clock — with the speed-up that fixes it, or how much slower would still do |
 
 ### ⑦ The accounts
 

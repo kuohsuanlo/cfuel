@@ -67,12 +67,13 @@ class TestAdvice:
 
     def test_natural_refill_first_waits(self):
         assert kind(usage(99, 15, 75)) == WAIT
-        assert kind(usage(99, 60, 75)) == WAIT
+        assert kind(usage(99, 48, 75)) == WAIT
 
     def test_no_room_after_the_refill_presses_before_it(self):
-        """Two hours between the refill and the expiry cannot burn a tank, so
-        a reset held for then would have nothing to refill."""
+        """One tank has to be burned either way; before the refill there are
+        61 hours to do it, after it 14 that other accounts want too."""
         assert kind(usage(99, 73, 75)) == PRESS
+        assert kind(usage(99, 61, 75)) == PRESS
 
     def test_a_distant_expiry_is_not_urgent(self):
         assert kind(usage(99, 24, 119 * 24)) == KEEP
@@ -137,23 +138,83 @@ class TestOrder:
         assert result.next_number is None
 
 
-class TestPace:
-    def test_counts_what_has_to_burn_before_the_expiry(self):
-        result = plan(
-            account(1, usage(69, 135, 75), is_active=True),
+class TestProjection:
+    @staticmethod
+    def project(rate: float, *accounts: PlanAccount):
+        return reset_plan.project(accounts, rate, NOW, threshold=99)
+
+    def test_one_account_wastes_what_its_week_cannot_burn(self):
+        # 50 h at 1%/h burns 50 of the 99 points that expire then.
+        out = self.project(1 / H, account(1, usage(0, 50), is_active=True))
+        assert out.wasted == pytest.approx(49, abs=0.1)
+        assert out.budget == pytest.approx(99)
+        assert out.wasted_pct == pytest.approx(49 / 99 * 100, abs=0.2)
+        assert out.factor == pytest.approx(99 / 50, rel=0.05)
+
+    def test_a_reset_is_budget_too(self):
+        # 99 points by the expiry earn a second 99, due 25 h later.
+        only = account(1, usage(0, 100, 75), is_active=True)
+        slow = self.project(99 / 75 / H, only)
+        assert slow.budget == pytest.approx(198)
+        assert slow.wasted == pytest.approx(99 - 25 * 99 / 75, abs=0.5)
+        assert self.project(4 / H, only).wasted == pytest.approx(0, abs=0.1)
+
+    def test_enough_speed_reports_the_slack(self):
+        out = self.project(10 / H, account(1, usage(0, 99), is_active=True))
+        assert out.wasted_pct == 0 and out.factor == pytest.approx(0.1, rel=0.06)
+
+    def test_staying_on_a_refilled_account_starves_the_urgent_ones(self):
+        """#1 refills for the rest of the week; #2 and #3 lose their resets at
+        75 h. Staying burns #1 again first."""
+        fleet = (
+            account(1, usage(90, 135, 75), is_active=True),
+            account(2, usage(0, 140, 75)),
+            account(3, usage(0, 160, 75)),
+        )
+        out = self.project(3.4 / H, *fleet)
+        assert out.should_move and out.wasted_pct <= reset_plan.NEGLIGIBLE_PCT
+
+    def test_target_speed_is_the_same_from_wherever_it_is_measured(self):
+        fleet = (
+            account(1, usage(90, 135, 75), is_active=True),
             account(2, usage(0, 140, 75)),
             account(3, usage(99, 15, 75)),
         )
-        speed = reset_plan.pace(result, 1 / 360, NOW, threshold=99)
-        assert speed.needed == pytest.approx(0.30 + 0.99 + 0.99)
-        assert speed.can_burn == pytest.approx(7.5)
-        assert speed.enough
-        assert not reset_plan.pace(result, 1 / 3600, NOW, threshold=99).enough
+        targets = []
+        for rate in (0.5 / H, 2 / H, 8 / H):
+            out = self.project(rate, *fleet)
+            assert self.project(rate * out.factor, *fleet).wasted_pct <= 1.0
+            targets.append(rate * out.factor)
+        assert max(targets) / min(targets) < 1.1
 
     def test_idle_projects_nothing(self):
-        result = plan(account(1, usage(0, 135, 75)))
-        assert reset_plan.pace(result, 0.0, NOW, threshold=99) is None
-        assert reset_plan.pace(result, None, NOW, threshold=99) is None
+        one = account(1, usage(0, 135, 75))
+        assert self.project(0.0, one) is None
+        assert self.project(None, one) is None
+
+    def test_a_hopeless_deadline_has_no_factor(self):
+        out = self.project(1 / DAY, account(1, usage(0, 0.01), is_active=True))
+        assert out.factor is None
+
+
+class TestMoveOn:
+    def test_the_active_reset_waits_until_the_account_is_behind(self):
+        result = plan(
+            account(1, usage(96, 135, 75), is_active=True),
+            account(2, usage(0, 140, 75)),
+        )
+        assert result.by_number["1"].kind == PRESS
+        moved = reset_plan.move_on(result)
+        assert moved.by_number["1"].kind == BURN
+        assert not moved.of(PRESS)
+
+    def test_not_when_there_is_nowhere_to_go_or_no_time_left(self):
+        alone = plan(account(1, usage(96, 135, 75), is_active=True))
+        assert reset_plan.move_on(alone) is alone
+        late = plan(
+            account(1, usage(60, 135, 2), is_active=True), account(2, usage(0, 140))
+        )
+        assert reset_plan.move_on(late).by_number["1"].kind == PRESS
 
 
 def text(lines) -> list[str]:
@@ -173,10 +234,10 @@ class TestBrief:
         rows = brief.table_lines(
             self.ACCOUNTS, result, NOW, threshold=99, width=width
         )
-        speed = reset_plan.pace(result, 1 / 336, NOW, threshold=99)
+        outlook = reset_plan.project(self.ACCOUNTS, 1 / 336, NOW, threshold=99)
         rows_plan = brief.plan_lines(
             result, NOW, threshold=99, width=width, narrow=True,
-            pct_per_s=1 / 336, speed=speed,
+            pct_per_s=1 / 336, outlook=outlook, average_pct_per_s=1 / 336,
         )
         assert all(brief.cells(line) <= width for line in text(rows + rows_plan))
         table = text(rows)
@@ -210,6 +271,17 @@ class TestBrief:
             result, NOW, threshold=99, width=200, narrow=False
         ))[0]
         assert "PRESS" in first and "/limit-reset" in first and "no switch" in first
+
+    def test_the_pace_line_names_the_waste_and_the_cure(self):
+        only = (account(1, usage(0, 50), is_active=True),)
+        out = reset_plan.project(only, 1 / H, NOW, threshold=99)
+        for width, narrow in ((200, False), (36, True)):
+            line = text(brief.plan_lines(
+                plan(*only), NOW, threshold=99, width=width, narrow=narrow,
+                pct_per_s=1 / H, outlook=out, average_pct_per_s=1 / H,
+            ))[-1]
+            assert "wastes 49%" in line and "2.0×" in line and "1%" in line
+            assert len(line) <= width
 
     def test_fit_counts_wide_characters(self):
         assert brief.cells("測試a") == 5

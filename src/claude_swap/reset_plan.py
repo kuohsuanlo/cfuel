@@ -46,8 +46,11 @@ LAST_CALL_S = 3 * 3600.0
 
 #: Room needed after the natural refill to burn a tank before the reset
 #: expires. With less than this (and more time before the refill than after
-#: it) waiting would leave the reset nothing worth refilling.
-WAIT_ROOM_S = 12 * 3600.0
+#: it) press first: either way one tank has to be burned to earn one refill,
+#: and before the refill there is longer to do it. A day, because a tank takes
+#: half of one or more and other accounts want the same hours — replaying a
+#: real fleet with 12h here lost up to 7% that a day's room did not.
+WAIT_ROOM_S = 24 * 3600.0
 
 _WEEK_S = 7 * 86400.0
 
@@ -95,16 +98,51 @@ class ResetPlan:
 
 
 @dataclass(frozen=True)
-class Pace:
-    """Whether the current speed can use every expiring reset, in tanks."""
+class Projection:
+    """What a week at one steady speed leaves unspent.
 
-    can_burn: float
-    needed: float
-    by_ts: float
+    Points are percent of ONE account's weekly window, so a fleet's budget is
+    routinely several hundred of them.
+    """
+
+    wasted: float  # points that expire unspent, resets included
+    budget: float  # points that expire within the horizon
+    by_account: dict[str, float]  # the wasted points, by whose they are
+    #: How many times this speed it takes to waste (almost) nothing. Below 1
+    #: there is slack; ``None`` when no speed would do.
+    factor: float | None
+    #: Points lost on top by using the active account's reset and STAYING on
+    #: it, instead of letting the engine move on and resetting it from behind.
+    stay_cost: float = 0.0
 
     @property
-    def enough(self) -> bool:
-        return self.can_burn >= self.needed
+    def should_move(self) -> bool:
+        """Staying saves one switch; this says it is not worth it."""
+        return self.stay_cost >= STAY_COST_PTS
+
+    @property
+    def wasted_pct(self) -> float:
+        return 100.0 * self.wasted / self.budget if self.budget > 0 else 0.0
+
+
+def move_on(plan: ResetPlan) -> ResetPlan:
+    """The same plan, with the active account's reset left until it is behind.
+
+    Pressed while it is active, the engine would sit on the refilled tank and
+    never reach the accounts that have to be spent first.
+    """
+    active = plan.active
+    if active is None or plan.next_number is None:
+        return plan
+    item = plan.by_number.get(active.number)
+    if item is None or item.kind != PRESS or item.last_call or item.fleet_dry:
+        return plan
+    held = replace(item, kind=BURN)
+    return replace(
+        plan,
+        advice=tuple(held if entry is item else entry for entry in plan.advice),
+        by_number={**plan.by_number, active.number: held},
+    )
 
 
 def _window(usage: dict | None, fable: bool) -> tuple[float, float | None] | None:
@@ -175,6 +213,21 @@ def spend_by_ts(usage: dict | str | None, now: float) -> float | None:
     return min(known) if known else None
 
 
+def _classify(
+    used: float, refill: float | None, expires: float | None, now: float
+) -> str:
+    horizon = (refill if refill is not None else now) + _WEEK_S
+    if expires is None or expires >= horizon:
+        return KEEP  # a whole further week starts and ends before it expires
+    if refill is not None and refill < expires and (
+        expires - refill >= min(WAIT_ROOM_S, refill - now)
+    ):
+        return WAIT
+    if used >= SPENT_PCT or (used > 0 and expires - now <= LAST_CALL_S):
+        return PRESS
+    return BURN
+
+
 def _advise_one(
     account: PlanAccount, key: str, fable: bool, now: float
 ) -> ResetAdvice | None:
@@ -188,20 +241,8 @@ def _advise_one(
         # The stored percent describes a week that is already over.
         used, refill = 0.0, None
 
-    last_call = False
-    horizon = refill + _WEEK_S if refill is not None else now + _WEEK_S
-    if expires is None or expires >= horizon:
-        kind = KEEP  # a whole further week starts and ends before it expires
-    elif refill is not None and refill < expires and (
-        expires - refill >= min(WAIT_ROOM_S, refill - now)
-    ):
-        kind = WAIT
-    elif used >= SPENT_PCT:
-        kind = PRESS
-    elif used > 0 and expires - now <= LAST_CALL_S:
-        kind, last_call = PRESS, True
-    else:
-        kind = BURN
+    kind = _classify(used, refill, expires, now)
+    last_call = kind == PRESS and used < SPENT_PCT
     return ResetAdvice(
         number=account.number,
         label=account.label,
@@ -308,36 +349,168 @@ def build_plan(
     )
 
 
-def pace(
-    plan: ResetPlan, pct_per_s: float | None, now: float, *, threshold: float
-) -> Pace | None:
-    """Can this speed empty every account whose reset is about to expire?
+#: How far ahead the projection looks: every weekly window ends once in it.
+HORIZON_S = _WEEK_S
 
-    Checked at each expiry in turn, and the first one that cannot be met is
-    the one reported; when all can, the last. ``None`` without a measured rate
-    or without anything to burn — an idle minute projects nothing.
+#: Waste below this share of the budget is rounding, not a reason to hurry.
+NEGLIGIBLE_PCT = 1.0
+
+#: Points a saved switch may cost before moving on is the better advice.
+STAY_COST_PTS = 5.0
+
+_FASTEST = 64.0
+_STRIDE = 1.04
+
+
+@dataclass
+class _Tank:
+    number: str
+    used: float
+    refill: float | None
+    expires: list[float]
+    is_active: bool
+
+
+def _simulate(
+    tanks: list[_Tank], rate: float, start: float, threshold: float,
+    *, stay: bool,
+) -> tuple[float, dict[str, float]]:
+    """``(budget, wasted points per account)`` after one horizon at ``rate``.
+
+    Plays the plan forward: stay on an account to the threshold, use its reset
+    when the plan says so, move to whichever has to be spent soonest. Event to
+    event rather than in steps, so the answer has no grid in it.
+
+    ``stay`` is the choice made when the active account is spent and refilled
+    by its own reset. Its fresh tank lasts until its weekly date, while other
+    accounts may have to be emptied days earlier, so carrying on there can
+    cost more than the switch it saves.
+    """
+    tanks = [replace(tank, expires=list(tank.expires)) for tank in tanks]
+    end = start + HORIZON_S
+    wasted: dict[str, float] = {}
+    budget = sum(
+        max(0.0, threshold - tank.used)
+        for tank in tanks if tank.refill is not None and tank.refill <= end
+    ) + threshold * sum(ts <= end for tank in tanks for ts in tank.expires)
+    now = start
+    current = next((tank for tank in tanks if tank.is_active), None)
+
+    def lose(tank: _Tank) -> None:
+        left = threshold - tank.used
+        if left > 0:
+            wasted[tank.number] = wasted.get(tank.number, 0.0) + left
+
+    def press(tank: _Tank) -> None:
+        lose(tank)  # whatever is unspent is refill this reset never gives
+        tank.used = 0.0
+        tank.expires.pop(0)
+
+    while now < end:
+        for tank in tanks:
+            if tank.refill is not None and tank.refill <= now:
+                lose(tank)
+                tank.used, tank.refill = 0.0, tank.refill + _WEEK_S
+            while tank.expires and tank.expires[0] <= now:
+                press(tank)
+            # Only once spent: the projection's own last call is the expiry
+            # itself, since a schedule does not oversleep.
+            if tank.used >= threshold and tank.expires and PRESS == _classify(
+                tank.used, tank.refill, tank.expires[0], now
+            ):
+                press(tank)
+                if tank is current and not stay:
+                    current = None
+        if current is None or current.used >= threshold:
+            usable = [tank for tank in tanks if tank.used < threshold]
+            current = min(
+                usable,
+                key=lambda tank: (
+                    min([ts for ts in (tank.refill, *tank.expires[:1])
+                         if ts is not None], default=float("inf")),
+                    tank.refill or float("inf"),
+                ),
+                default=None,
+            )
+        upcoming = [
+            ts for tank in tanks for ts in (tank.refill, *tank.expires[:1])
+            if ts is not None and ts > now
+        ]
+        step = min([end, *upcoming]) - now
+        if current is not None:
+            # Never a zero step: a float remainder must not stall the clock.
+            fill = max(1e-6, (threshold - current.used) / rate)
+            if fill <= step:
+                step, current.used = fill, threshold
+            else:
+                current.used += rate * step
+        now += step
+    return budget, wasted
+
+
+def project(
+    accounts: Sequence[PlanAccount],
+    pct_per_s: float | None,
+    now: float,
+    *,
+    threshold: float,
+) -> Projection | None:
+    """How much of the next week's budget this speed wastes, and the cure.
+
+    Assumes the speed is held around the clock and the resets are used when
+    the plan says. ``None`` without a measured rate or anything to lose.
     """
     if not pct_per_s or pct_per_s <= 0:
         return None
-    needs = sorted(
-        (
-            item.expires_ts,
-            threshold if item.kind == WAIT else max(0.0, threshold - item.used_pct),
-        )
-        for item in plan.advice
-        if item.kind in (BURN, WAIT) and item.window == "7d" and item.expires_ts
-    )
-    result: Pace | None = None
-    needed = 0.0
-    for index, (expires, amount) in enumerate(needs):
-        needed += amount
-        if index + 1 < len(needs) and needs[index + 1][0] == expires:
+    tanks: list[_Tank] = []
+    for account in accounts:
+        window = _window(account.usage, False)
+        if window is None or account.disabled:
             continue
-        result = Pace(
-            can_burn=pct_per_s * (expires - now) / 100.0,
-            needed=needed / 100.0,
-            by_ts=expires,
-        )
-        if not result.enough:
-            break
-    return result
+        used, refill = window
+        if refill is not None and refill <= now:
+            used, refill = 0.0, None
+        bucket = account.usage.get("resets") if account.usage else None
+        raw = bucket.get("expires") if isinstance(bucket, dict) else None
+        ends = sorted(
+            ts for ts in map(parse_reset_ts, raw if isinstance(raw, list) else [])
+            if ts is not None and now < ts <= now + HORIZON_S
+        ) if _grant(account.usage, "resets", now) else []
+        tanks.append(_Tank(account.number, used, refill, ends, account.is_active))
+    if not tanks:
+        return None
+
+    def play(rate: float) -> tuple[float, dict[str, float], float]:
+        """``(budget, waste of the better choice, what staying costs)``."""
+        budget, moved = _simulate(tanks, rate, now, threshold, stay=False)
+        _, stayed = _simulate(tanks, rate, now, threshold, stay=True)
+        cost = sum(stayed.values()) - sum(moved.values())
+        return budget, stayed if cost < STAY_COST_PTS else moved, cost
+
+    budget, lost, stay_cost = play(pct_per_s)
+    if budget <= 0:
+        return None
+
+    def share(rate: float) -> float:
+        return 100.0 * sum(play(rate)[1].values()) / budget
+
+    # SCANNED, NOT BISECTED: the engine finishes an account before leaving it,
+    # so a slightly faster week can land worse and waste is not monotone. From
+    # the measured speed, walk to the nearest one on the other side of the line.
+    factor: float | None = 1.0
+    if share(pct_per_s) > NEGLIGIBLE_PCT:
+        while factor is not None and share(pct_per_s * factor) > NEGLIGIBLE_PCT:
+            factor = factor * _STRIDE if factor < _FASTEST else None
+    else:
+        while factor > 1 / _FASTEST and (
+            share(pct_per_s * factor / _STRIDE) <= NEGLIGIBLE_PCT
+        ):
+            factor /= _STRIDE
+    if factor is not None and factor > 1.0:
+        # Whether to stay is asked AT THE SPEED BEING ADVISED: too slow to save
+        # everything anyway, the order stops mattering and staying looks free.
+        stay_cost = play(pct_per_s * factor)[2]
+    return Projection(
+        wasted=sum(lost.values()), budget=budget, by_account=lost, factor=factor,
+        stay_cost=stay_cost,
+    )
