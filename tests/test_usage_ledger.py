@@ -240,6 +240,8 @@ class TestPrune:
         old = self._age(world.write("aaa/subagents/agent-1.jsonl", request("m2")), 9)
         saved = self._age(world.write("aaa/tool-results/out.txt", "x" * 50), 9)
         self._age(world.write("aaa/subagents/agent-1.meta.json", "{}"), 9)
+        self._age(world.write("aaa/subagents/workflows/wf_1/journal.jsonl", "{}\n"), 9)
+        self._age(world.write("aaa/tool-results/page.pdf", "x"), 9)
         world.write("aaa/subagents/agent-2.jsonl", request("m3"))
         link = world.projects / "-p/aaa/subagents/agent-3.jsonl"
         link.symlink_to(main)

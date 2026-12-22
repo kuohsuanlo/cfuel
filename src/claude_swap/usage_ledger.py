@@ -481,8 +481,9 @@ class UsageLedger:
     ) -> list[tuple[Path, int]]:
         """Subagent transcripts and saved tool output nobody touched lately.
 
-        Never a main transcript, which is what ``--resume`` reads, and never a
-        transcript the log has not read to its last byte.
+        Never a main transcript, which is what ``--resume`` reads; never a
+        workflow's ``journal.jsonl``, which is what resumes a workflow; and
+        never a transcript the log has not read to its last byte.
         """
         self._load_state()
         cutoff = time.time() - older_than_s
@@ -495,7 +496,7 @@ class UsageLedger:
                     continue
                 for name in names:
                     path = Path(folder, name)
-                    if not saved and path.suffix != ".jsonl":
+                    if not path.match("*.txt" if saved else "agent-*.jsonl"):
                         continue
                     try:
                         if path.is_symlink():
