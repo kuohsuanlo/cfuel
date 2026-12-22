@@ -144,8 +144,8 @@ needs nothing from you is not there:
 | `PRESS` | Use it now at claude.ai/settings/usage, signed in as that account. The same account carries `← PRESS RESET NOW` in the list. Then press `f` here to fetch at once |
 | `pace` | What share of the next 7 days' budget is wasted if the last 30 minutes' speed is held around the clock — with the speed-up that fixes it, or how much slower would still do |
 
-cfuel cannot use a reset for you: Claude Code's `/limit-reset` covers 5-hour
-resets only, and the server refuses this kind of login.
+cfuel does not use a reset for you: when tried, Claude Code's `/limit-reset`
+answered only for 5-hour resets, and no direct request was accepted.
 
 Usage is read every 1–5 minutes for the active account, 5–10 for the others and 3
 for one that is spent and holds a reset. Opening the screen, or `f`, reads now.
