@@ -1889,6 +1889,73 @@ class TestFleetScreen:
                 accounts = self._text(app, "#fleet-accounts")
                 assert ("\n\n" in accounts) is blank
 
+    @staticmethod
+    def _holding(pct7: float, expires_s: float) -> UsageEntry:
+        """No 5h limit, and one limit reset expiring in ``expires_s``."""
+        entry = make_entry(None, pct7, scoped=[("Fable", 12.0)])
+        entry.last_good["resets"] = {"left": 1, "expires": [_iso_in(expires_s)]}
+        return entry
+
+    async def test_reset_plan_sits_under_the_burn_rate(
+        self, tmp_path, fake_fleet_engine
+    ):
+        fake = FakeSwitcher(
+            [
+                make_account(1, active=True, entry=self._holding(40.0, 86400)),
+                make_account(2, entry=self._holding(99.0, 86400)),
+            ],
+            tmp_path,
+        )
+        app = _fleet_app(fake)
+        async with app.run_test(size=(160, 50)) as pilot:
+            await settle(pilot)
+            plan = self._text(app, "#fleet-plan")
+            assert "PRESS  2 user2 99%" in plan and "/limit-reset" in plan
+            assert "use up 1 user1 40%" in plan
+            assert app.screen.query_one("#fleet-plan").display
+
+    async def test_no_resets_no_plan_block(self, tmp_path, fake_fleet_engine):
+        app = _fleet_app(self._fleet(tmp_path))
+        async with app.run_test(size=(160, 50)) as pilot:
+            await settle(pilot)
+            assert not app.screen.query_one("#fleet-plan").display
+
+    async def test_narrow_screen_is_percent_first_without_the_pet(
+        self, tmp_path, fake_fleet_engine
+    ):
+        """On a phone: no pet, no organization, every percent on screen."""
+        fake = FakeSwitcher(
+            [
+                make_account(1, active=True, entry=self._holding(40.0, 86400)),
+                make_account(2, entry=self._holding(99.0, 86400)),
+            ],
+            tmp_path,
+        )
+        app = _fleet_app(fake)
+        async with app.run_test(size=(42, 40)) as pilot:
+            await settle(pilot)
+            assert not app.screen.query_one("#fleet-status").display
+            assert "40%" in self._text(app, "#fleet-headline")
+            rows = self._text(app, "#fleet-accounts").splitlines()
+            assert len(rows) == 3  # header + one line per account
+            assert "99%" in rows[2] and "PRESS" in rows[2]
+            for selector in ("#fleet-headline", "#fleet-bars", "#fleet-burn",
+                             "#fleet-plan", "#fleet-accounts"):
+                for line in self._text(app, selector).splitlines():
+                    assert len(line) <= 38, (selector, line)
+
+    async def test_widening_the_window_brings_the_tree_and_the_pet_back(
+        self, tmp_path, fake_fleet_engine
+    ):
+        app = _fleet_app(self._fleet(tmp_path))
+        async with app.run_test(size=(50, 40)) as pilot:
+            await settle(pilot)
+            assert not app.screen.query_one("#fleet-status").display
+            await pilot.resize_terminal(150, 50)
+            await settle(pilot)
+            assert app.screen.query_one("#fleet-status").display
+            assert "├ 5h:" in self._text(app, "#fleet-accounts")
+
     async def test_active_without_session_limit_greys_the_5h_row(
         self, tmp_path, fake_fleet_engine
     ):

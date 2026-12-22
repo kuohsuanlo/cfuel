@@ -23,12 +23,14 @@ _PALETTES: dict[str, dict[str, str]] = {
         "accent": "\033[38;5;173m",  # warm salmon/terracotta (xterm 173)
         "muted": "\033[38;5;250m",  # soft gray -- readable, but quieter than normal
         "red": "\033[31m",
+        "green": "\033[32m",
         "yellow": "\033[33m",
     },
     "light": {
         "accent": "\033[38;2;149;76;42m",  # #954c2a burnt sienna
         "muted": "\033[38;2;99;93;85m",  # #635d55
         "red": "\033[38;2;173;49;40m",  # #ad3128
+        "green": "\033[38;2;62;107;46m",  # #3e6b2e
         "yellow": "\033[38;2;121;89;17m",  # #795911 deep ochre
     },
 }
@@ -163,6 +165,20 @@ def bold_accent(text: str) -> str:
 def yellowed(text: str) -> str:
     """Yellow for warning-toned text (string form; ``warning()`` prints)."""
     return _style(text, _pal("yellow"))
+
+
+def toned(text: str, tone: str) -> str:
+    """One :mod:`claude_swap.brief` span in this palette's colours."""
+    codes = {
+        "strong": (_BOLD,),
+        "muted": (_pal("muted"),),
+        "track": (_DIM,),
+        "accent": (_BOLD, _pal("accent")),
+        "ok": (_pal("green"),),
+        "warn": (_pal("yellow"),),
+        "crit": (_BOLD, _pal("red")),
+    }.get(tone)
+    return _style(text, *codes) if codes else text
 
 
 # --- Line printers (call print() internally) ---

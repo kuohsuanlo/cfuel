@@ -32,7 +32,7 @@ from textual.containers import Horizontal, Vertical
 from textual.screen import Screen
 from textual.widgets import Footer, Static
 
-from claude_swap import fleet, oauth
+from claude_swap import brief, fleet, oauth, reset_plan
 from claude_swap.autoswitch import AutoSwitchEngine, AutoSwitchEvent, pct_label
 from claude_swap import burn as burn_mod
 from claude_swap.burn import BurnTracker, TranscriptBurnSensor
@@ -484,6 +484,15 @@ _BAR_ROWS: tuple[tuple[str, str | None], ...] = (
 _BAR_MIN = 12
 _BAR_MAX = 36
 
+# The sprite with its sleep puff, and the gap between it and the account list:
+# as designed, and the least it may shrink to before the pet is hidden instead.
+_PET_W = 37
+_PET_GAP = 10
+_PET_GAP_MIN = 2
+
+# Working sessions listed by name on a narrow screen before "+N more".
+_NARROW_SESSIONS = 6
+
 
 class FleetScreen(Screen):
     """The single-screen fleet view."""
@@ -533,6 +542,9 @@ class FleetScreen(Screen):
         # tick because process inspection is far too slow for frame rate.
         self._instance_groups: list[tuple[str, str, str, str]] = []
         self._show_usage = True
+        # Columns the account list occupies, so the pet knows what is left.
+        self._list_width = 0
+        self._pet_layout: tuple[bool, int] | None = None
 
     def compose(self) -> ComposeResult:
         # The pet sits in its own column on the RIGHT. Below the gauges it
@@ -542,6 +554,7 @@ class FleetScreen(Screen):
             yield Static("", id="fleet-headline")
             yield Static("", id="fleet-bars")
             yield Static("", id="fleet-burn")
+            yield Static("", id="fleet-plan")
             # The pet sits BESIDE the account list, not down the whole right
             # edge: the gauges want the full width and the list is the only
             # block tall enough to park something next to.
@@ -576,6 +589,7 @@ class FleetScreen(Screen):
             cache_path=self.app.switcher.backup_dir / "sky.json",
             location=getattr(self._settings, "location", None),
         )
+        self._apply_width()
         self.watch(self.app, "snapshot", self._on_snapshot)
         self.watch(self.app, "theme", self._on_theme_change)
         self._start_engine()
@@ -597,6 +611,54 @@ class FleetScreen(Screen):
 
     def _on_theme_change(self, _theme: str) -> None:
         self._display_tick()
+
+    # -- width --------------------------------------------------------------
+
+    @property
+    def _narrow(self) -> bool:
+        """Too narrow for the account tree: a phone, or a split pane."""
+        return self.size.width < brief.NARROW_BELOW
+
+    def _content_width(self) -> int:
+        """Columns a line may use: the padding and the scrollbar are not ours."""
+        return max(20, self.size.width - 4)
+
+    def _apply_width(self) -> None:
+        self.set_class(self._narrow, "narrow")
+
+    def on_resize(self) -> None:
+        self._apply_width()
+        if self._tracker is not None:
+            self._display_tick()
+
+    @staticmethod
+    def _paint(lines: list[brief.Line], palette: Palette) -> Text:
+        """Spans from :mod:`claude_swap.brief` in this theme's colours."""
+        tones = {
+            "strong": f"bold {palette.foreground}",
+            "plain": palette.foreground,
+            "muted": palette.muted,
+            "track": palette.track,
+            "accent": f"bold {palette.accent}",
+            "ok": palette.sev_ok,
+            "warn": palette.sev_warn,
+            "crit": f"bold {palette.sev_crit}",
+        }
+        text = Text(no_wrap=True, overflow="ellipsis")
+        for index, line in enumerate(lines):
+            if index:
+                text.append("\n")
+            for chunk, tone in line:
+                text.append(chunk, style=tones[tone])
+        return text
+
+    @staticmethod
+    def _fit_lines(text: Text, width: int) -> Text:
+        """Every line cut to ``width``: a wrapped gauge reads as damage."""
+        lines = list(text.split("\n", allow_blank=True))
+        for line in lines:
+            line.truncate(width, overflow="ellipsis")
+        return Text("\n", no_wrap=True, overflow="ellipsis").join(lines)
 
     def _on_snapshot(self, snapshot: AccountsSnapshot | None) -> None:
         """Feed every fresh API reading to the calibrator, then repaint.
@@ -955,6 +1017,8 @@ class FleetScreen(Screen):
         hidden — a layout that changed height on `h` would shift everything
         above it and make the key feel like it broke something.
         """
+        if not self._pet_fits():
+            return
         frame = self._sprite_frame()
         # Asleep when nothing is being spent on this machine. That makes the
         # pet report something the numbers do not: whether the burn reading is
@@ -1007,6 +1071,29 @@ class FleetScreen(Screen):
             style=palette.muted if asleep else palette.accent,
         )
         self._update_status(text)
+
+    def _pet_fits(self) -> bool:
+        """Show the pet only where the WHOLE sprite fits beside the list.
+
+        A clipped sprite is noise, and on a phone it pushed the account list
+        apart and repainted a picture nobody could see several times a second
+        over the connection. The gap before it gives way first.
+        """
+        try:
+            pet = self.query_one("#fleet-status", Static)
+        except Exception:
+            return False
+        room = self._content_width() - self._list_width
+        fits = not self._narrow and room >= _PET_W + _PET_GAP_MIN
+        gap = min(_PET_GAP, room - _PET_W) if fits else 0
+        if (fits, gap) != self._pet_layout:
+            # Called every animation frame; only a change may touch layout.
+            self._pet_layout = (fits, gap)
+            pet.display = fits
+            if fits:
+                pet.styles.padding = (0, 0, 0, gap)
+                pet.styles.width = _PET_W + gap
+        return fits
 
     def _render_log(self, palette: Palette) -> None:
         """The engine's latest line, under Running instances."""
@@ -1176,8 +1263,13 @@ class FleetScreen(Screen):
         self._render_headline(self._window_segments("7d", now), now, palette)
         self._render_status(palette)
         self._render_bars(segments, now, palette)
+        plan = self._reset_plan(now)
         self._render_burn(palette)
-        self._render_accounts(segments, now, palette)
+        self._render_plan(plan, now, palette)
+        if self._narrow:
+            self._render_table(plan, now, palette)
+        else:
+            self._render_accounts(segments, now, palette)
         self._render_log(palette)
 
     def _tier_style(self, segment: fleet.FleetSegment, palette: Palette) -> str:
@@ -1191,6 +1283,9 @@ class FleetScreen(Screen):
     def _render_headline(
         self, segments: list[fleet.FleetSegment], now: float, palette: Palette
     ) -> None:
+        if self._narrow:
+            self._render_narrow_headline(palette)
+            return
         text = Text(no_wrap=True, overflow="ellipsis")
         text.append("All fuel", style=f"bold {palette.foreground}")
         text.append("    ")
@@ -1232,6 +1327,46 @@ class FleetScreen(Screen):
             if self._adjusting:
                 text.append("  ← → adjust · enter done", style=palette.muted)
         self.query_one("#fleet-headline", Static).update(text)
+
+    def _render_narrow_headline(self, palette: Palette) -> None:
+        """The active account's percent, before anything else on the screen."""
+        text = Text(no_wrap=True, overflow="ellipsis")
+        snapshot = self.app.snapshot
+        active = next(
+            (a for a in snapshot.accounts if a.is_active), None
+        ) if snapshot else None
+        limit = self._settings.threshold if self._settings else 100.0
+        if active is not None:
+            usage = self._live_usage(active, time.time())
+            text.append(
+                f"{active.number} {active.alias or active.email.split('@', 1)[0]}",
+                style=f"bold {palette.foreground}",
+            )
+            for name, pct, _ in oauth.relevant_windows(usage, ("all",)):
+                if name != "7d":
+                    text.append(f" {name}", style=palette.muted)
+                text.append(
+                    f" {pct:.0f}%",
+                    style=palette.sev_crit if pct >= limit
+                    else palette.sev_warn if pct >= 80 else palette.sev_ok,
+                )
+            text.append("  ")
+        text.append(
+            " AUTO " if self._armed else " MANUAL ",
+            style=f"bold {palette.accent} reverse" if self._armed
+            else f"{palette.muted} reverse",
+        )
+        text.append(
+            f" at {pct_label(limit)}%",
+            style=palette.accent if self._adjusting else palette.muted,
+        )
+        if self._adjusting:
+            text.append(" ← →", style=palette.muted)
+        elif not self._armed:
+            text.append(" ↑↓ enter", style=palette.muted)
+        self.query_one("#fleet-headline", Static).update(
+            self._fit_lines(text, self._content_width())
+        )
 
     def _bar_width(self) -> int:
         """Bounded, like every bar in this tool.
@@ -1594,6 +1729,9 @@ class FleetScreen(Screen):
             )
             return
 
+        if self._narrow:
+            self._render_narrow_bars(rows, segments, palette)
+            return
         width = self._bar_width()
         text = Text(no_wrap=True, overflow="ellipsis")
         label_width = max(len(label) for label, _ in rows)
@@ -1667,6 +1805,16 @@ class FleetScreen(Screen):
             text.append(filled)
             text.append(spent)
             text.append("  ")
+            # COUNTDOWNS GIVE WAY BEFORE PERCENTAGES. The list under the
+            # gauges repeats every date; the percent is what this one is for.
+            extra = sorted(unlimited, key=lambda n: order.get(n, 0)) if (
+                label == "5h"
+            ) else []
+            with_countdown = gutter + width + 3 + sum(
+                len(f"{seg.number} {100 - seg.window_headroom_pct:.0f}%")
+                + len(seg.countdown_text(now)) + 4
+                for seg in row
+            ) + sum(len(n) + 12 for n in extra) <= self._content_width()
             for position, (segment, colour) in enumerate(zip(row, colours)):
                 if position:
                     text.append(" · ", style=palette.track)
@@ -1679,14 +1827,14 @@ class FleetScreen(Screen):
                 text.append(
                     f"{100 - segment.window_headroom_pct:.0f}%", style=colour
                 )
-                countdown = segment.countdown_text(now)
+                countdown = segment.countdown_text(now) if with_countdown else ""
                 if countdown:
                     text.append(f" {countdown}", style=palette.muted)
             if label == "5h":
                 # Accounts without a session limit are not in the bar (there
                 # is no 5h tank to draw), but leaving them out of the list
                 # reads as "not measured".
-                for number in sorted(unlimited, key=lambda n: order.get(n, 0)):
+                for number in extra:
                     text.append(" · ", style=palette.track)
                     text.append(f"{number} no limit", style=palette.muted)
             # ▲ BELOW: where quota is being drawn from right now. Two markers
@@ -1725,7 +1873,58 @@ class FleetScreen(Screen):
         # the last marker. Moving one line below a marker made the last row's
         # status vanish, which is the same class of bug as publishing a
         # half-written record.
-        self.query_one("#fleet-bars", Static).update(text)
+        self.query_one("#fleet-bars", Static).update(
+            self._fit_lines(text, self._content_width())
+        )
+
+    def _render_narrow_bars(
+        self,
+        rows: list[tuple[str, list[fleet.FleetSegment]]],
+        segments: list[fleet.FleetSegment],
+        palette: Palette,
+    ) -> None:
+        """One line per window: percent, how long it lasts, the gauge.
+
+        The per-account figures and the ▼ ▲ pointers are the table's job here;
+        repeated on every gauge they wrapped into six lines apiece.
+        """
+        text = Text(no_wrap=True, overflow="ellipsis")
+        rows = [(label, row) for label, row in rows if row]
+        if not rows:
+            self.query_one("#fleet-bars", Static).update(text)
+            return
+        room = self._content_width()
+        label_width = max(len(label) for label, _ in rows)
+        runway = {label: self._runway_text(label, row) for label, row in rows}
+        runway_width = max(len(value) for value in runway.values())
+        colour_of = self._account_colours(segments, palette)
+        order = {
+            seg.number: rank
+            for rank, seg in enumerate(reversed(self._deadline_rank(segments)))
+        }
+        greyed = self._active_number() in self._unlimited_session_numbers()
+        for index, (label, row) in enumerate(rows):
+            row = sorted(row, key=lambda s: order.get(s.number, 0))
+            weights = self._account_weights(row)
+            head = (
+                f"{label:<{label_width}} "
+                f"{fleet.remaining_tank_pct(row, weights):>4.0f}% "
+            )
+            if runway_width:
+                head += f"{runway[label]:<{runway_width}} "
+            filled, spent, _ = self._gauge(
+                row,
+                [colour_of.get(seg.number, palette.muted) for seg in row],
+                max(_BAR_MIN, min(_BAR_MAX, room - len(head) - 1)),
+                weights,
+            )
+            start = len(text) + (1 if index else 0)
+            text.append(("\n" if index else "") + head, style=palette.muted)
+            text.append(filled)
+            text.append(spent)
+            if label == "5h" and greyed:
+                text.stylize(palette.track, start, len(text))
+        self.query_one("#fleet-bars", Static).update(self._fit_lines(text, room))
 
     def _marker(
         self, text, column, glyph, segment, colour, palette, now, *,
@@ -1846,6 +2045,9 @@ class FleetScreen(Screen):
         if not windows:
             target.update(Text("burn  measuring…", style=palette.muted))
             return
+        if self._narrow:
+            target.update(self._narrow_burn(active, tokens_per_s, palette))
+            return
         binding = max(windows, key=lambda w: w[1])[0]
         label_width = max(len(name) for name, _, _ in windows)
         drawn = 0
@@ -1920,6 +2122,119 @@ class FleetScreen(Screen):
             text.append("\n      ")
             text.append(handover)
         target.update(text)
+
+    def _weekly_rate(self, number: str) -> float | None:
+        """Measured percent per second of the 7-day window, or None."""
+        if self._tracker is None:
+            return None
+        rate = self._tracker.estimate(number, "7d").pct_per_s
+        return rate if rate and rate > 0 else None
+
+    def _narrow_burn(self, active, tokens_per_s: float, palette: Palette) -> Text:
+        """``burn 1%/336s · 99% in 2.8h`` — the speed, and where it leads."""
+        text = Text(no_wrap=True, overflow="ellipsis")
+        text.append("burn ", style=palette.muted)
+        rate = self._weekly_rate(active.number)
+        if rate is None:
+            text.append(
+                f"{tokens_per_s:,.0f} tok/s · calibrating"
+                if tokens_per_s > 0 else "idle",
+                style=palette.muted,
+            )
+            return text
+        text.append(f"1%/{1 / rate:.0f}s", style=palette.foreground)
+        window = (self._live_usage(active, time.time()) or {}).get("seven_day")
+        limit = self._settings.threshold if self._settings else 100.0
+        eta = brief.eta_text(
+            window.get("pct") if isinstance(window, dict) else None, limit, rate
+        )
+        if eta:
+            text.append(f" · {pct_label(limit)}% in ", style=palette.muted)
+            text.append(eta, style=palette.foreground)
+        return text
+
+    def _plan_accounts(self, now: float) -> list[reset_plan.PlanAccount]:
+        snapshot = self.app.snapshot
+        if snapshot is None:
+            return []
+        return [
+            reset_plan.PlanAccount(
+                number=account.number,
+                label=account.alias or account.email,
+                usage=self._live_usage(account, now),
+                is_active=account.is_active,
+                disabled=account.disabled,
+            )
+            for account in snapshot.accounts
+            if account.kind != "api_key"
+        ]
+
+    def _reset_plan(self, now: float) -> reset_plan.ResetPlan:
+        return reset_plan.build_plan(
+            self._plan_accounts(now),
+            now,
+            threshold=self._settings.threshold if self._settings else 100.0,
+            models=self._models(),
+        )
+
+    def _render_plan(
+        self, plan: reset_plan.ResetPlan, now: float, palette: Palette
+    ) -> None:
+        """Which reset to use, which to hold, and what this speed can reach.
+
+        Under the burn rate because it is that number's consequence: the rate
+        decides when the active account is spent and how many resets can be
+        earned before they expire.
+        """
+        limit = self._settings.threshold if self._settings else 100.0
+        rate = self._weekly_rate(plan.active.number) if plan.active else None
+        lines = brief.plan_lines(
+            plan,
+            now,
+            threshold=limit,
+            width=self._content_width(),
+            narrow=self._narrow,
+            pct_per_s=rate,
+            speed=reset_plan.pace(plan, rate, now, threshold=limit),
+        )
+        target = self.query_one("#fleet-plan", Static)
+        target.display = bool(lines)
+        self.set_class(bool(lines), "has-plan")
+        target.update(self._paint(lines, palette))
+
+    def _render_table(
+        self, plan: reset_plan.ResetPlan, now: float, palette: Palette
+    ) -> None:
+        """The account list on a narrow screen: one line each, percent first."""
+        snapshot = self.app.snapshot
+        target = self.query_one("#fleet-accounts", Static)
+        if snapshot is None:
+            target.update(Text("loading…", style=palette.muted))
+            return
+        selected = None
+        if (
+            not self._armed
+            and self._selected is not None
+            and self._selected < len(snapshot.accounts)
+        ):
+            selected = snapshot.accounts[self._selected].number
+        target.update(self._paint(
+            brief.table_lines(
+                self._plan_accounts(now),
+                plan,
+                now,
+                threshold=self._settings.threshold if self._settings else 100.0,
+                width=self._content_width(),
+                selected=selected,
+                dead=frozenset(
+                    a.number for a in snapshot.accounts if self._token_dead(a)
+                ),
+            ),
+            palette,
+        ))
+        self._instance_groups = self._collect_running_instances()
+        self._render_instances(palette)
+        self._render_pricing(palette)
 
     def _less_capable_numbers(self, segments) -> set[str]:
         """Accounts the engine may take WITHOUT waiting for the risk axis.
@@ -2155,6 +2470,7 @@ class FleetScreen(Screen):
                     ("└ " if position == len(lines) - 1 else "├ "), style=palette.track
                 )
                 text.append(line, style=palette.muted)
+        self._list_width = max(line.cell_len for line in text.split("\n"))
         target.update(text)
         self._instance_groups = self._collect_running_instances()
         self._render_instances(palette)
@@ -2225,7 +2541,7 @@ class FleetScreen(Screen):
             (name, counts, _model_price(name)) for name, counts in models.items()
         ]
         priced = [row for row in priced if row[2] is not None]
-        if not self._show_usage or not priced:
+        if self._narrow or not self._show_usage or not priced:
             target.update(Text(""))
             return
         priced.sort(key=lambda row: -_price(row[1], row[2]))
@@ -2252,6 +2568,9 @@ class FleetScreen(Screen):
         """Which sessions share the account, by name, and which are working."""
         rows = getattr(self, "_instance_groups", None)
         if not rows:
+            return
+        if self._narrow:
+            self._render_narrow_instances(rows, palette)
             return
         text = Text(no_wrap=True, overflow="ellipsis")
         text.append(
@@ -2308,5 +2627,30 @@ class FleetScreen(Screen):
                         text.append(f"  ${row[1]:,.0f}", style=palette.track)
         try:
             self.query_one("#fleet-instances", Static).update(text)
+        except Exception:
+            pass
+
+    def _render_narrow_instances(self, rows, palette: Palette) -> None:
+        """Only the sessions that are WORKING; the idle ones are a count."""
+        working = [row for row in rows if row[1] == "busy"]
+        room = self._content_width()
+        text = Text(no_wrap=True, overflow="ellipsis")
+        text.append(f"Sessions {len(rows)}", style=f"bold {palette.foreground}")
+        text.append(f" · {len(working)} working", style=palette.muted)
+        spinner = _SPINNER[(self._ticks // 2) % len(_SPINNER)]
+        for name, _status, _project, _real, model_field in working[:_NARROW_SESSIONS]:
+            text.append(f"\n{spinner} ", style=palette.accent)
+            text.append(name, style=palette.foreground)
+            model = model_field.partition("\x00")[0]
+            if model:
+                text.append(f"  {model}", style=palette.track)
+        if len(working) > _NARROW_SESSIONS:
+            text.append(
+                f"\n  +{len(working) - _NARROW_SESSIONS} more", style=palette.track
+            )
+        try:
+            self.query_one("#fleet-instances", Static).update(
+                self._fit_lines(text, room)
+            )
         except Exception:
             pass

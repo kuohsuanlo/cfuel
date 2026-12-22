@@ -136,6 +136,17 @@ adopts it — but **only ever downward**: on a quiet machine the suggestion is 9
 and adopting that would hand back the reserve of someone who had deliberately set
 94.
 
+Under the burn rate is the **reset plan**, shown only while an account holds a
+limit reset that is about to expire:
+
+| Line | Meaning |
+|---|---|
+| `PRESS` | Use it now. On the active account type `/limit-reset` in Claude Code, no switch; for another, `cfuel run N` first, or claude.ai → Settings → Usage |
+| `use up` | Burn these first, in this order, then use each one's reset by the date shown |
+| `wait` | Not yet: the window refills by itself before the reset expires |
+| `next` | What happens when the active account is spent |
+| `pace` | How many accounts' worth this speed burns by then, against how many are needed to use every reset |
+
 ### ⑦ The accounts
 
 Every window of every account, with its reset and a countdown. `(!)` marks one at
@@ -154,6 +165,14 @@ weather where you are. It **costs no tokens** — the sun is arithmetic on the
 clock, and the weather is one small key-less request on a background thread, a
 few times an hour, cached to disk. With no network it draws a clear sky rather
 than presenting a default as a measurement.
+
+### On a narrow terminal (a phone)
+
+Below 100 columns the screen turns compact: one line per account, **percent
+first**, then when it refills, when its reset expires and what to do, with the
+name last and cut to fit. Beep, organization names, API pricing and idle sessions
+are left out. `cfuel list` does the same. On a terminal wide enough for the full
+list but not for all of Beep, only Beep is hidden.
 
 ### ⑨ Sessions
 
@@ -216,6 +235,13 @@ does it go to the usable account whose weekly window resets **soonest**.
 cfuel config set autoswitch.sensitivity exhaust    # the default
 cfuel config set autoswitch.sensitivity proactive  # also switch early (below)
 ```
+
+**Limit resets count toward the deadline.** Using one empties the window but does
+**not** move its weekly date, so quota burned before the reset expires comes back
+for free and quota burned after it does not. An account's deadline is therefore
+the earlier of its weekly window and the reset it holds, and that is what the
+engine ranks by; ties go to the sooner weekly window. cfuel only reminds you — it
+never uses a reset itself, because that cannot be undone.
 
 Everything under "Spend what is about to expire" and the burst guard's early
 trigger apply only in `proactive`.

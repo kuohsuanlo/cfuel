@@ -73,6 +73,7 @@ from claude_swap.printer import (
     format_age,
     ide_short_name,
     muted,
+    toned,
     warning,
 )
 from claude_swap.paths import (
@@ -84,7 +85,7 @@ from claude_swap.paths import (
     migrate_legacy_backup_dir,
 )
 from claude_swap.process_detection import get_running_instances
-from claude_swap import poll_policy
+from claude_swap import brief, poll_policy, reset_plan
 from claude_swap.settings import load_settings, parse_model_names, settings_path
 from claude_swap.usage_store import (
     FetchRecord,
@@ -130,6 +131,22 @@ COMPACT_ACCOUNTS_ABOVE = 5
 def compact_account_list(count: int) -> bool:
     """Drop the blank line between accounts once the list gets long."""
     return count > COMPACT_ACCOUNTS_ABOVE
+
+
+def _terminal_width() -> tuple[int, bool]:
+    """``(columns, narrow)`` of stdout; a pipe is never narrow, nor cut."""
+    try:
+        if not sys.stdout.isatty():
+            return 1000, False
+    except (AttributeError, ValueError):
+        return 1000, False
+    columns = shutil.get_terminal_size().columns
+    return columns, columns < brief.NARROW_BELOW
+
+
+def _print_spans(lines: list[brief.Line]) -> None:
+    for line in lines:
+        print("".join(toned(text, tone) for text, tone in line))
 
 
 def _resets_note(resets: object, kind: str = "") -> str:
@@ -5375,8 +5392,20 @@ class ClaudeAccountSwitcher:
             return self._build_list_payload(accounts_info, entries)
 
         seq_data = self._get_sequence_data() or {}
-        print(bolded("Accounts:"))
-        for i, (num, email, org_name, org_uuid, is_active, _, alias) in enumerate(accounts_info):
+        width, narrow = _terminal_width()
+        table_rows, plan_rows = self._brief_lines(
+            accounts_info, entries, seq_data, width, narrow
+        )
+        # The token detail has no place in a one-line row, so asking for it
+        # keeps the full tree at any width.
+        as_table = narrow and not show_token_status
+        if as_table:
+            _print_spans(table_rows)
+        else:
+            print(bolded("Accounts:"))
+        for i, (num, email, org_name, org_uuid, is_active, _, alias) in enumerate(
+            [] if as_table else accounts_info
+        ):
             tag = self._get_display_tag(email, org_name, org_uuid)
             label = f"{accent(alias)} ({email})" if alias else email
             markers = ""
@@ -5394,6 +5423,10 @@ class ClaudeAccountSwitcher:
             if i < len(accounts_info) - 1 and not compact_account_list(len(accounts_info)):
                 print()
 
+        if plan_rows:
+            print()
+            _print_spans(plan_rows)
+
         # Safety copies (unclaimed credentials) are deliberately NOT surfaced
         # here: users can't act on them (recovery is always /login + cswap
         # add), and with no GC a one-time event would nag forever. They stay
@@ -5407,6 +5440,8 @@ class ClaudeAccountSwitcher:
             for msg in lockstep_warnings:
                 warning(msg)
 
+        if as_table:
+            return None  # a phone is asking about quota, not about folders
         # Running instances
         try:
             sessions, ide_instances = get_running_instances()
@@ -5439,6 +5474,43 @@ class ClaudeAccountSwitcher:
                     print(f"  {dimmed('●')} {muted(label)}   {muted(cwd)}  {dimmed(f'({", ".join(parts)})')}")
         except Exception:
             self._logger.debug("Failed to detect running instances", exc_info=True)
+
+    def _brief_lines(
+        self,
+        accounts_info: list[tuple[int, str, str, str, bool, str, str]],
+        entries: dict[str, UsageEntry],
+        seq_data: dict,
+        width: int,
+        narrow: bool,
+    ) -> tuple[list[brief.Line], list[brief.Line]]:
+        """``(one-line-per-account table, reset plan)`` for ``list_accounts``."""
+        settings = load_settings(self.backup_dir)
+        now = time.time()
+        accounts = [
+            reset_plan.PlanAccount(
+                number=str(num),
+                label=alias or email,
+                usage=entries[str(num)].last_good,
+                is_active=is_active,
+                disabled=self._disabled_from_data(seq_data, str(num)),
+            )
+            for num, email, _org, _uuid, is_active, _creds, alias in accounts_info
+        ]
+        plan = reset_plan.build_plan(
+            accounts,
+            now,
+            threshold=settings.threshold,
+            models=parse_model_names(settings.model),
+        )
+        table = brief.table_lines(
+            accounts, plan, now, threshold=settings.threshold, width=width,
+            dead=frozenset(
+                num for num, entry in entries.items() if entry.token_dead()
+            ),
+        )
+        return table, brief.plan_lines(
+            plan, now, threshold=settings.threshold, width=width, narrow=narrow
+        )
 
     def _active_account_usage(
         self, account_num: str, current_email: str, org_uuid: str

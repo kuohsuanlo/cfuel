@@ -226,6 +226,14 @@ AddTokenModal Input {
     height: 1;
     margin-bottom: 1;
 }
+/* What to do with the limit resets, directly under the speed it follows from. */
+#fleet-plan {
+    height: auto;
+    margin-bottom: 1;
+}
+.has-plan #fleet-burn {
+    margin-bottom: 0;
+}
 #fleet-accounts {
     height: auto;
 }
@@ -268,4 +276,15 @@ AddTokenModal Input {
     height: auto;
     width: auto;
     padding-left: 4;
+}
+
+/* A phone or a split pane: rows are as scarce as columns. */
+.narrow #fleet-top {
+    padding: 0 1;
+}
+.narrow #fleet-headline {
+    margin-bottom: 0;
+}
+.narrow #fleet-pricing {
+    display: none;
 }

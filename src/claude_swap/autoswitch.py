@@ -60,6 +60,7 @@ from claude_swap.poll_policy import (
     RESET_SLACK_S,
     binding_pct,
 )
+from claude_swap.reset_plan import spend_by_ts
 from claude_swap.settings import AutoSwitchSettings, atomic_write_json, parse_model_names
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.usage_store import due_candidate, plan_oversleeps_interval
@@ -2231,10 +2232,14 @@ class AutoSwitchEngine:
         twice per tick: on the stored snapshot to decide provisionally, then
         on the escalated refetch to re-verify before switching.
         """
-        # consume-first ranks by soonest weekly reset; a proactive (below-
-        # threshold) target must reset strictly sooner than where we are.
+        # consume-first ranks by the soonest date an account must be spent by; a
+        # proactive (below-threshold) target must be due strictly sooner than
+        # where we are.
+        # SPEND-BY, not the bare weekly reset: an account holding a limit reset
+        # that expires sooner has to be burned by THAT date, or the reset has
+        # nothing to refill and is lost (see reset_plan.spend_by_ts).
         active_reset_ts = (
-            _seven_day_reset_ts(usage.get(current), now) if consume_first else None
+            spend_by_ts(usage.get(current), now) if consume_first else None
         )
         # What the account we are sitting on is currently losing per hour.
         # `None` (no weekly window, or no known future reset) reads as 0.0 for
@@ -2355,6 +2360,7 @@ class AutoSwitchEngine:
                 if (consume_first or waste_first)
                 else None
             )
+            spend_by = spend_by_ts(usage.get(num), now) if consume_first else None
             risk = waste_risk(usage.get(num), self._models, now) if waste_first else None
             recovery_ts = (
                 _binding_recovery_ts(usage.get(num), self._models, now)
@@ -2482,14 +2488,15 @@ class AutoSwitchEngine:
                     ):
                         continue
                 elif consume_first:
-                    # Purely proactive on reset ordering: below the threshold,
-                    # only move to accounts whose weekly window resets sooner
-                    # than the active one (above the threshold we must move, so
-                    # any healthy account qualifies and the sort picks soonest).
+                    # Purely proactive on deadline ordering: below the
+                    # threshold, only move to accounts that must be spent
+                    # sooner than the active one (above the threshold we must
+                    # move, so any healthy account qualifies and the sort
+                    # picks soonest).
                     if trigger == "consume-first" and (
-                        reset_ts is None
+                        spend_by is None
                         or active_reset_ts is None
-                        or reset_ts >= active_reset_ts
+                        or spend_by >= active_reset_ts
                     ):
                         continue
                 elif active_headroom is not None:
@@ -2537,9 +2544,15 @@ class AutoSwitchEngine:
                     -h,
                 )
             elif consume_first:
-                # Soonest weekly reset first (unknown resets sort last), most
-                # headroom breaks ties, then sequence order.
-                key = (reset_ts if reset_ts is not None else float("inf"), -h)
+                # Soonest spend-by date first (unknown sorts last). Resets
+                # handed out in one batch all expire together, so the weekly
+                # reset — when the refilled tank dies — breaks that tie, then
+                # most headroom, then sequence order.
+                key = (
+                    spend_by if spend_by is not None else float("inf"),
+                    reset_ts if reset_ts is not None else float("inf"),
+                    -h,
+                )
             else:
                 key = (-h,)
             qualifying.append((key, num))

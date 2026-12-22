@@ -1048,6 +1048,46 @@ class TestListAccountsUsage:
         assert "10%" in output
         assert "50%" in output
 
+    def test_list_on_a_narrow_terminal_is_one_line_per_account(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys
+    ):
+        """A phone gets percentages and the reset plan, not wrapped emails."""
+        from datetime import datetime, timedelta, timezone
+
+        def ahead(**kw):
+            return (datetime.now(timezone.utc) + timedelta(**kw)).isoformat()
+
+        sample_sequence_data["accounts"]["1"]["email"] = "test@example.com"
+        creds = json.dumps({"claudeAiOauth": {"accessToken": "sk-active"}})
+        backup = json.dumps({"claudeAiOauth": {"accessToken": "sk-backup"}})
+        response = {
+            "seven_day": {"utilization": 99.0, "resets_at": ahead(days=5)},
+            "cedar_ember": {"eligible": True, "grants": [
+                {"resets_left": 1, "ends_at": ahead(days=3), "gives_back_weekly": False}
+            ]},
+        }
+        mock_response = MagicMock()
+        mock_response.read.return_value = json.dumps(response).encode()
+        mock_response.__enter__ = lambda s: s
+        mock_response.__exit__ = MagicMock(return_value=False)
+
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        switcher._write_json(switcher.sequence_file, sample_sequence_data)
+
+        with patch.object(switcher, "_read_credentials", return_value=creds), \
+             patch.object(switcher, "_read_account_credentials", return_value=backup), \
+             patch("claude_swap.switcher._terminal_width", return_value=(40, True)), \
+             patch("claude_swap.oauth.urllib.request.urlopen", return_value=mock_response):
+            switcher.list_accounts()
+
+        lines = capsys.readouterr().out.splitlines()
+        assert max(map(len, lines)) <= 40
+        assert lines[1].startswith("▶ 1")
+        assert lines[2].startswith("  2  99%") and "PRESS" in lines[2]
+        assert "example.com" not in "".join(lines)
+        assert "PRESS 2 account2 99%" in lines
+
     def test_list_shows_alias_before_email(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys
     ):

@@ -3333,6 +3333,25 @@ class TestExhaustSensitivity:
         assert outcome is TickOutcome.SWITCHED
         assert h.active_number() == 2
 
+    def test_an_expiring_limit_reset_outranks_a_sooner_weekly_reset(
+        self, temp_home
+    ):
+        """#3 refills last, but holds a reset that dies before #2 refills:
+        only quota burned by then is given back, so it goes first."""
+        holding = _usage7(10, 10, _R_LATEST)
+        holding["resets"] = {
+            "left": 1,
+            "expires": ["2024-01-04T00:00:00Z"],
+        }
+        h = self._harness(temp_home)
+        outcome = h.tick_with_usage({
+            "1": _usage7(99, 99, _R_LATER),
+            "2": _usage7(10, 10, _R_SOON),
+            "3": holding,
+        })
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+
     def test_a_spent_soonest_account_is_skipped(self, temp_home):
         h = self._harness(temp_home)
         outcome = h.tick_with_usage({
