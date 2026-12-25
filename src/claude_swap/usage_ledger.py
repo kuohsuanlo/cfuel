@@ -395,6 +395,7 @@ class UsageLedger:
             return False
         try:
             self._sweep(list(projects), jobs, on_progress)
+            self._group_sessions()
         finally:
             lock.release()
         return True
@@ -485,9 +486,8 @@ class UsageLedger:
         if pending:
             self._flush()
 
-    def group_sessions(self) -> None:
+    def _group_sessions(self) -> None:
         """Work out again which session names are one line of work."""
-        self._load_state()
         before = load_groups(self.root)
         groups = group_names(self._sessions, load_rows(self.root, {}), before)
         if groups != before:
@@ -724,7 +724,6 @@ def main(argv: list[str] | None = None) -> int:
     if ledger.sweep(
         project_roots(), on_progress=lambda share: print(f"{share:.4f}", flush=True)
     ):
-        ledger.group_sessions()
         ledger.commit(f"usage up to {time.strftime('%Y-%m-%d %H:%M')}")
         # The running totals this log replaced.
         (args.root.parent / "cache" / "lifetime.json").unlink(missing_ok=True)

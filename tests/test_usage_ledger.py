@@ -134,6 +134,43 @@ class TestCounting:
             assert not UsageLedger(world.log).sweep([world.projects])
 
 
+class TestSessions:
+    def test_a_rename_after_the_fact_moves_what_was_already_logged(self, world):
+        world.write("aaa.jsonl", titled("carry on (Branch)"),
+                    request("m1", path=world.game / "a"))
+        assert world.sweep()[0]["session"] == "carry on"
+        world.write("aaa.jsonl", titled("art"), request("m2"))
+        rows = world.sweep()
+        assert {row["session"] for row in rows} == {"art"}
+        assert {row["session_name"] for row in rows} == {"carry on", "art"}
+        assert sum(row["usd"] for row in rows) == pytest.approx(40.0)
+        assert load_rows(world.log, {})[0]["session"] in ("carry on", "art")
+
+    def test_a_branch_is_traced_to_its_parent(self, world):
+        parent, child = "a" * 8 + "-0000-0000-0000-" + "0" * 12, "bbbbbbbb"
+        world.write(f"{parent}.jsonl", titled("art"),
+                    request("m1", path=world.game / "a"))
+        copied = json.loads(request("m1", path=world.game / "a"))
+        copied["forkedFrom"] = {"sessionId": parent, "messageUuid": "x"}
+        world.write(f"{child}.jsonl", titled("what now (Branch)"),
+                    json.dumps(copied, separators=(",", ":")) + "\n", request("m2"))
+        assert ranked(world.sweep(), "session") == [
+            ("art", pytest.approx(40.0), 2_000_000, 2)
+        ]
+
+    def test_a_log_from_before_titles_were_kept_is_read_again_safely(self, world):
+        world.write("aaa.jsonl", titled("old"), titled("new"),
+                    request("m1", path=world.game / "a"))
+        before = world.sweep()
+        state = json.loads((world.log / ".state.json").read_text())
+        for entry in state["sessions"].values():
+            del entry["names"], entry["parent"]
+        (world.log / ".state.json").write_text(json.dumps(state))
+        assert world.sweep() == before
+        state = json.loads((world.log / ".state.json").read_text())
+        assert state["sessions"]["aaa"]["names"] == ["old", "new"]
+
+
 class TestRepo:
     def test_the_checkout_that_holds_the_path(self, world):
         home = Path.home()
