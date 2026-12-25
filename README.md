@@ -199,14 +199,16 @@ screen:
 - On the right, that repo opened like a folder: models, months, sessions, main
   chats against subagents, each with its cost and share. Space scrolls.
 - `←` `→` change the period: all time, today, last 7 or 30 days, this month, last month.
+- `g` lists **sessions** on the left instead (again for repos); the right side then
+  shows which repos that session worked on.
 - `d` turns the right side into **USD per day**, one fixed colour per model, for
-  the highlighted repo.
-- `/` searches the repos (`esc` clears it); `s` sorts by cost, A–Z or last used.
+  the highlighted line.
+- `/` searches the names (`esc` clears it; a session is found by its old names too); `s` sorts by cost, A–Z or last used.
 - `p` switches the price: **then** is each model at its price that day, **now** is
   the same work on the newest model of its family at today's price (Opus 5 → 5.6).
 
 In a terminal:
-`cfuel costs [repo] [--period this-month] [--price now] [--sort name] [--json]`.
+`cfuel costs [name] [--by session] [--period this-month] [--price now] [--sort name] [--json]`.
 
 **Each request counts once, subagents included.** Claude Code writes a line per
 content block, all repeating the same usage, and a branched session starts with
@@ -222,6 +224,21 @@ a later price change does not rewrite the past. A version the price table does
 not have yet borrows the nearest one in its family until it does. **It is not a
 bill**: a
 subscription is flat.
+
+**Sessions that are one line of work are counted as one.** A long job goes through
+many sessions: branched, renamed, mistyped, "you are the previous X, carry on".
+They are joined on, in this order:
+
+1. What Claude Code recorded: a session's earlier names, and the session it was
+   branched from.
+2. Nearly the same name **and** the same repos: a typo, a short form (`-mech` for
+   `-mechanism`), an added version (`26-4-endrod`).
+3. Never named at all: the session its opening line mentions, else the one with
+   the most similar repos on the same days.
+
+A joined session lists every name it has had under `names/`. Only the counting is
+affected; the log keeps the original names. To correct a match, `/rename` the
+session in Claude Code to the name it belongs with.
 
 #### Where the logs are, and clearing them
 
@@ -412,7 +429,7 @@ Everything upstream can do, under one name. `cfuel help` prints the full list.
 | `cfuel` | Open the screen |
 | `cfuel add` | Add the currently logged-in account |
 | `cfuel list` / `ls` | List accounts and their usage |
-| `cfuel costs [repo]` | Spend per repo and per model |
+| `cfuel costs [name]` | Spend per repo (`--by session`: per session) and per model |
 | `cfuel costs --prune [DAYS]` | Delete old subagent transcripts and tool output, once counted |
 | `cfuel status` | Show the current account |
 | `cfuel switch [num\|email]` | Rotate, or jump to one account |

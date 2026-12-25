@@ -37,6 +37,7 @@ from claude_swap import burn as burn_mod
 from claude_swap.burn import BurnTracker, TranscriptBurnSensor
 from claude_swap.models import AccountsSnapshot
 from claude_swap.pricing import PRICE_DATE, model_label
+from claude_swap.session_groups import shown as shown_name
 from claude_swap.settings import (
     SETTING_SPECS,
     load_settings,
@@ -2509,8 +2510,10 @@ class FleetScreen(Screen):
             )
             if not self.app.hide_names:
                 text.append(f"  {project}", style=palette.track)
-            if name in spent:  # its own, subagents included
-                text.append(f"  {dollars(spent[name][0])}", style=palette.muted)
+            logged = shown_name(name)
+            line = spent.get(feed.groups.get(logged, logged))
+            if line:  # everything that counts under this name, subagents included
+                text.append(f"  {dollars(line[0])}", style=palette.muted)
         if hidden:
             text.append(f"\n  +{hidden} idle  (i to show)", style=palette.track)
         try:

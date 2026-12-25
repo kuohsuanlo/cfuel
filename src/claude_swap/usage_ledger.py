@@ -7,6 +7,7 @@ that matter in a folder of small text files, one per day, under git::
     usage-log/
       days/2026/12/22.jsonl   one line per repo + session + model + version
       ids/2026/12/22.bin      8-byte hash of each request already counted
+      session-groups.json     session names that count as one (session_groups)
 
 A line carries the price it was costed at, so a later price change never
 rewrites the past. Once a transcript has been read into the log it can be
@@ -43,9 +44,10 @@ from pathlib import Path
 from claude_swap import pricing
 from claude_swap.locking import FileLock
 from claude_swap.paths import get_backup_root, get_claude_config_home
+from claude_swap.session_groups import UNASSIGNED, group_names, shown
 
 ID_BYTES = 8
-UNASSIGNED = "(unassigned)"
+_GROUPS = "session-groups.json"
 _COUNTS = ("input", "output", "cache_read", "cache_write_5m", "cache_write_1h")
 #: Bytes unread before a sweep is worth several processes.
 _PARALLEL_BYTES = 1_000_000_000
@@ -55,6 +57,7 @@ _EDIT_WEIGHT = 5
 #: How long subagent transcripts and tool output are left alone by default.
 KEEP_DAYS = 7
 _BRANCH = re.compile(r" \(Branch(?: \d+)?\)$")
+_PARENT = re.compile(rb'"forkedFrom":\s*\{"sessionId":\s*"([0-9a-f-]{36})"')
 
 #: ``(id, day, model, version, repo or None, five token counts)``.
 Record = tuple[bytes, str, str, str, "str | None", tuple[int, ...]]
@@ -162,7 +165,8 @@ class _File:
 class _Read:
     file: _File
     records: list[Record] = field(default_factory=list)
-    title: str | None = None
+    titles: list[str] = field(default_factory=list)
+    parent: str | None = None  # the session this one was branched from
 
 
 def _day_of(stamp: object) -> str:
@@ -192,8 +196,13 @@ def _read_file(file: _File) -> _Read:
                 if not raw.endswith(b"\n"):
                     break  # still being written; next time starts from here
                 file.at += len(raw)
+                if out.parent is None and not file.agent and b'"forkedFrom"' in raw:
+                    match = _PARENT.search(raw)
+                    out.parent = match.group(1).decode() if match else None
                 if b'"custom-title"' in raw and not file.agent:
-                    out.title = _title(raw) or out.title
+                    title = _title(raw)
+                    if title and title not in out.titles[-1:]:
+                        out.titles.append(title)
                 elif b'"usage"' in raw and b'"assistant"' in raw:
                     _read_request(raw, found, votes, _finder)
     except OSError:
@@ -400,6 +409,8 @@ class UsageLedger:
             at, repo = self._files.get(file.path, (0, None))
             if file.size < at:
                 at, repo = 0, None  # rewritten: the position means nothing now
+            if not file.agent and "names" not in self._sessions.get(file.session, {}):
+                at, repo = 0, None  # read before titles were kept; costs are safe
             file.at, file.repo = at, repo
             if file.size > at:
                 pending.append(file)
@@ -416,7 +427,7 @@ class UsageLedger:
             entry = self._sessions.setdefault(
                 read.file.session, {"title": None, "repos": {}}
             )
-            title = _BRANCH.sub("", entry["title"] or read.file.session[:8])[:60]
+            title = shown(entry["title"] or read.file.session[:8])
             for record in read.records:
                 if record[4] is None:
                     orphans.append((record, read.file))
@@ -434,7 +445,7 @@ class UsageLedger:
                 repo = max(
                     entry["repos"], key=entry["repos"].get, default=UNASSIGNED
                 )
-                title = _BRANCH.sub("", entry["title"] or file.session[:8])[:60]
+                title = shown(entry["title"] or file.session[:8])
                 self._book(record, repo, title, file.agent)
             orphans.clear()
 
@@ -451,7 +462,10 @@ class UsageLedger:
             entry = self._sessions.setdefault(
                 read.file.session, {"title": None, "repos": {}}
             )
-            entry["title"] = read.title or entry["title"]
+            names = entry.setdefault("names", [])
+            names.extend(t for t in read.titles if t not in names[-1:])
+            entry["title"] = names[-1] if names else entry["title"]
+            entry["parent"] = entry.get("parent") or read.parent
             mains.append(read)
             progress(read, starts[read.file.path])
         # A branch opens with a copy of its parent, whose cost it is not.
@@ -470,6 +484,16 @@ class UsageLedger:
         settle()
         if pending:
             self._flush()
+
+    def group_sessions(self) -> None:
+        """Work out again which session names are one line of work."""
+        self._load_state()
+        before = load_groups(self.root)
+        groups = group_names(self._sessions, load_rows(self.root, {}), before)
+        if groups != before:
+            _replace(self.root / _GROUPS, json.dumps(
+                groups, ensure_ascii=False, indent=1
+            ).encode())
 
     # git ------------------------------------------------------------------
 
@@ -631,17 +655,29 @@ def _replace(path: Path, data: bytes) -> None:
 # -- reading the log back --------------------------------------------------
 
 
-def load_rows(root: Path) -> list[dict]:
+def load_groups(root: Path) -> dict[str, str]:
+    """``{session name: the name it counts under}``, where they differ."""
+    try:
+        return json.loads((root / _GROUPS).read_text("utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def load_rows(root: Path, groups: dict[str, str] | None = None) -> list[dict]:
     """Every line of the log, with its ``day``, total ``tokens`` and ``usd_now``.
 
     ``usd`` is the price of the day. ``usd_now`` is the same tokens on the
-    newest model of the same family, at today's price.
+    newest model of the same family, at today's price. ``session`` is the line of
+    work it counts under, ``session_name`` what it was called at the time.
     """
+    groups = load_groups(root) if groups is None else groups
     rows = []
     for path in sorted((root / "days").glob("*/*/*.jsonl")):
         day = f"{path.parent.parent.name}-{path.parent.name}-{path.stem}"
         for row in _read_rows(path):
             row["day"] = day
+            row["session_name"] = row["session"]
+            row["session"] = groups.get(row["session"], row["session"])
             _reprice(row)
             counts = [row[name] for name in _COUNTS]
             row["tokens"] = sum(counts)
@@ -688,6 +724,7 @@ def main(argv: list[str] | None = None) -> int:
     if ledger.sweep(
         project_roots(), on_progress=lambda share: print(f"{share:.4f}", flush=True)
     ):
+        ledger.group_sessions()
         ledger.commit(f"usage up to {time.strftime('%Y-%m-%d %H:%M')}")
         # The running totals this log replaced.
         (args.root.parent / "cache" / "lifetime.json").unlink(missing_ok=True)

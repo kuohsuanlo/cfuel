@@ -1,4 +1,4 @@
-"""The costs screen: repos on the left, what the highlighted one spent on the right.
+"""The costs screen: repos or sessions on the left, the highlighted one on the right.
 
 NOT A BILL. A subscription is flat; this is what the same work would have cost
 at the API's list price on the day it was done.
@@ -36,6 +36,8 @@ PERIODS = (
     "all time", "today", "last 7 days", "last 30 days", "this month", "last month",
 )
 SORTS = ("cost", "A-Z", "last used")
+#: What the left side can list; the names are fields of a row.
+LISTS = ("repo", "session")
 _BAR_W = 16
 _MAX_LEAVES = 10
 #: One hue per model, in a fixed order whose neighbours stay apart for
@@ -63,6 +65,8 @@ class CostFeed:
     def __init__(self) -> None:
         self.root: Path | None = None
         self.rows: list[dict] = []
+        #: See ``usage_ledger.load_groups``.
+        self.groups: dict[str, str] = {}
         #: Changes whenever ``rows`` does.
         self.version = 0
         #: Share read by a sweep long enough to be worth showing, else None.
@@ -130,9 +134,10 @@ class CostFeed:
         return gone
 
     def _publish(self, root: Path) -> None:
-        rows = usage_ledger.load_rows(root)
+        groups = usage_ledger.load_groups(root)
+        rows = usage_ledger.load_rows(root, groups)
         if root == self.root:
-            self.rows = rows
+            self.rows, self.groups = rows, groups
             self.version += 1
 
 
@@ -171,19 +176,29 @@ def short_repo(repo: str) -> str:
     return repo.rsplit("/", 1)[-1]
 
 
-def ranked_repos(rows: list[dict], sort: str = "cost", search: str = "") -> list[tuple]:
-    """``(repo, USD)`` for repos matching every word of ``search``, in order."""
+def ranked_by(
+    rows: list[dict], field: str, sort: str = "cost", search: str = ""
+) -> list[tuple]:
+    """``(name, USD)`` for the repos or sessions matching every word of ``search``.
+
+    A session is also found by any name it used to have.
+    """
     words = search.casefold().split()
+    text: dict[str, set[str]] = {}
+    for row in rows if words else ():
+        text.setdefault(row[field], {row[field].casefold()}).add(
+            row["session_name"].casefold() if field == "session" else ""
+        )
     ranking = [
-        (repo, usd) for repo, usd, *_ in usage_ledger.ranked(rows, "repo")
-        if all(word in repo.casefold() for word in words)
+        (name, usd) for name, usd, *_ in usage_ledger.ranked(rows, field)
+        if all(any(word in known for known in text[name]) for word in words)
     ]
     if sort == "A-Z":
         ranking.sort(key=lambda item: short_repo(item[0]).casefold())
     elif sort == "last used":
         last: dict[str, str] = {}
         for row in rows:
-            last[row["repo"]] = max(last.get(row["repo"], ""), row["day"])
+            last[row[field]] = max(last.get(row[field], ""), row["day"])
         ranking.sort(key=lambda item: last[item[0]], reverse=True)
     return ranking
 
@@ -248,21 +263,24 @@ def _tokens(count: float) -> str:
     return f"{count:.0f}"
 
 
-def stand_ins(rows: list[dict]) -> dict[str, str]:
-    """``project 1`` and so on for every repo, by cost over the whole log.
+def stand_ins(rows: list[dict]) -> dict[tuple[str, str], str]:
+    """``project 1``, ``session 1`` and so on, by cost over the whole log.
 
-    From the whole log so that a project keeps its number in every period.
+    From the whole log so that each keeps its number in every period.
     """
     return {
-        repo: f"project {rank}"
-        for rank, (repo, *_) in enumerate(usage_ledger.ranked(rows, "repo"), 1)
+        (field, name): f"{word} {rank}"
+        for field, word in (("repo", "project"), ("session", "session"))
+        for rank, (name, *_) in enumerate(usage_ledger.ranked(rows, field), 1)
     }
 
 
-def _heading(repo: str | None, hidden: dict[str, str] | None) -> str:
-    if repo is None:
-        return "all repos"
-    return hidden.get(repo, "project") if hidden else repo
+def _heading(
+    field: str, name: str | None, hidden: dict[tuple[str, str], str] | None
+) -> str:
+    if name is None:
+        return f"all {field}s"
+    return hidden.get((field, name), field) if hidden is not None else name
 
 
 def _rate_leaves(rows: list[dict], today: bool) -> list[tuple[str, str]]:
@@ -288,22 +306,23 @@ def _rates(rates) -> str:
 
 
 def detail_text(
-    rows: list[dict], repo: str | None, width: int, colours: Palette,
-    *, today: bool = False, hidden: dict[str, str] | None = None,
+    rows: list[dict], field: str, chosen: str | None, width: int, colours: Palette,
+    *, today: bool = False, hidden: dict[tuple[str, str], str] | None = None,
 ) -> Text:
-    """One repo's spend as a folder tree: models, months, sessions, who ran it.
+    """One repo's or session's spend as a folder tree: models, months, the
+    sessions in the repo or the repos of the session, and who ran it.
 
     ``today`` says the rows are at today's price, so each model is shown with
     the one it was costed on. ``hidden`` (see ``stand_ins``) is given when no
     project or session may be named.
     """
     whole = sum(row["usd"] for row in rows)
-    rows = [row for row in rows if repo is None or row["repo"] == repo]
+    rows = [row for row in rows if chosen is None or row[field] == chosen]
     usd = sum(row["usd"] for row in rows)
     text = Text(no_wrap=True, overflow="ellipsis")
-    text.append(_heading(repo, hidden), style=f"bold {colours.foreground}")
+    text.append(_heading(field, chosen, hidden), style=f"bold {colours.foreground}")
     text.append(f"   {dollars(usd)}", style=f"bold {colours.sev_ok}")
-    if repo is not None and whole:
+    if chosen is not None and whole:
         text.append(f"   {usd / whole:.1%}", style=colours.muted)
     text.append(
         f"\n{sum(row['requests'] for row in rows):,} requests"
@@ -313,6 +332,7 @@ def detail_text(
     if not rows:
         return text
     agent = {True: "subagents", False: "main chats"}
+    other = "repo" if field == "session" else "session"
 
     def model_name(model: str) -> str:
         newest = successor(model)
@@ -326,12 +346,17 @@ def detail_text(
                     usage_ledger.ranked(rows, "model")]),
         ("months", sorted(((name, cost) for name, cost, *_ in
                            usage_ledger.ranked(rows, "month")), reverse=True)),
-        ("sessions", [(f"session {rank}" if hidden else name, cost)
-                      for rank, (name, cost, *_) in
-                      enumerate(usage_ledger.ranked(rows, "session"), 1)]),
+        (f"{other}s", [
+            (_heading(other, item, hidden) if hidden is not None or other == "session"
+             else short_repo(item), cost)
+            for item, cost, *_ in usage_ledger.ranked(rows, other)
+        ]),
         ("run by", [(agent[name], cost) for name, cost, *_ in
                     usage_ledger.ranked(rows, "agent")]),
     ]
+    names = usage_ledger.ranked(rows, "session_name")
+    if field == "session" and chosen is not None and len(names) > 1 and hidden is None:
+        branches.insert(3, ("names", [(name, cost) for name, cost, *_ in names]))
     bar = _BAR_W if width >= 56 else 0
     name_w = max(10, min(30, width - 7 - 9 - 6 - (bar + 2 if bar else 0)))
     for index, (branch, leaves) in enumerate(branches):
@@ -395,13 +420,14 @@ def _tick(top: float) -> float:
 
 
 def daily_text(
-    rows: list[dict], repo: str | None, width: int, height: int,
-    colours: Palette, hues: dict[str, str], *, hidden: dict[str, str] | None = None,
+    rows: list[dict], field: str, chosen: str | None, width: int, height: int,
+    colours: Palette, hues: dict[str, str],
+    *, hidden: dict[tuple[str, str], str] | None = None,
 ) -> Text:
     """USD per day as stacked columns, one colour per model."""
-    rows = [row for row in rows if repo is None or row["repo"] == repo]
+    rows = [row for row in rows if chosen is None or row[field] == chosen]
     text = Text(no_wrap=True, overflow="ellipsis")
-    text.append(_heading(repo, hidden), style=f"bold {colours.foreground}")
+    text.append(_heading(field, chosen, hidden), style=f"bold {colours.foreground}")
     text.append(
         f"   {dollars(sum(row['usd'] for row in rows))}", style=f"bold {colours.sev_ok}"
     )
@@ -492,6 +518,7 @@ class CostsScreen(Screen):
         Binding("escape", "back", "Back"),
         Binding("c,q", "app.pop_screen", show=False),
         Binding("d", "daily", "Daily / tree"),
+        Binding("g", "list", "Repos / sessions"),
         Binding("slash", "search", "Search"),
         Binding("s", "sort", "Sort"),
         Binding("p", "price", "Then / now"),
@@ -506,17 +533,18 @@ class CostsScreen(Screen):
         super().__init__()
         self._period = 0
         self._sort = 0
+        self._list = 0
         self._today = False
         self._daily = False
         self._search = ""
-        self._repos: list[str | None] = []
+        self._names: list[str | None] = []
         self._drawn: tuple | None = None
 
     def compose(self) -> ComposeResult:
         yield Static("", id="costs-title")
         with Horizontal(id="costs-body"):
             with Vertical(id="costs-left"):
-                yield Input(placeholder="repo name", id="costs-search")
+                yield Input(placeholder="name", id="costs-search")
                 yield OptionList(id="costs-repos")
             with VerticalScroll(id="costs-detail", can_focus=False):
                 yield Static("", id="costs-tree")
@@ -591,7 +619,14 @@ class CostsScreen(Screen):
         self.app.toggle_names()
         self._refresh_all()
 
-    def _hidden(self) -> dict[str, str] | None:
+    def action_list(self) -> None:
+        """Repos on the left, or the sessions the work was done in."""
+        self._list = (self._list + 1) % len(LISTS)
+        self._names = []  # a repo is not a session: start from the top
+        self.query_one("#costs-detail").scroll_home(animate=False)
+        self._refresh_all()
+
+    def _hidden(self) -> dict[tuple[str, str], str] | None:
         return stand_ins(feed.rows) if self.app.hide_names else None
 
     def action_daily(self) -> None:
@@ -622,7 +657,7 @@ class CostsScreen(Screen):
         self._search = event.value
         self._refresh_all()
         # Straight to the best match: the point of a search is its detail.
-        found = len(self._repos) > 1 and bool(event.value.strip())
+        found = len(self._names) > 1 and bool(event.value.strip())
         self.query_one(OptionList).highlighted = 1 if found else 0
 
     def on_input_submitted(self, _event) -> None:
@@ -665,7 +700,9 @@ class CostsScreen(Screen):
             "  now: on today's models" if self._today else "  then: price of the day",
             style=colours.sev_warn if self._today else colours.muted,
         )
-        title.append(f"  sorted by {SORTS[self._sort]}", style=colours.muted)
+        title.append(
+            f"  {LISTS[self._list]}s by {SORTS[self._sort]}", style=colours.muted
+        )
         title.append("  not a bill", style=colours.track)
         self.query_one("#costs-title", Static).update(title)
         self.query_one("#costs-disk", Static).update(disk_text(
@@ -674,7 +711,7 @@ class CostsScreen(Screen):
         self._offer_once()
         drawn = (
             feed.version, self._period, self.app.theme,
-            self._today, self._sort, self._search, self.app.hide_names,
+            self._today, self._sort, self._search, self.app.hide_names, self._list,
         )
         if drawn != self._drawn:
             self._drawn = drawn
@@ -682,12 +719,13 @@ class CostsScreen(Screen):
         self._show_detail()
 
     def _fill_list(self, rows: list[dict], colours: Palette) -> None:
-        """Rebuild the list with the same repo still highlighted."""
+        """Rebuild the list with the same line still highlighted."""
         listing = self.query_one(OptionList)
         chosen = self._chosen()
-        ranking = ranked_repos(rows, SORTS[self._sort], self._search)
+        field = LISTS[self._list]
+        ranking = ranked_by(rows, field, SORTS[self._sort], self._search)
         if chosen is not None and not self._search and all(
-            repo != chosen for repo, _ in ranking
+            name != chosen for name, _ in ranking
         ):
             ranking.append((chosen, 0.0))  # idle this period, still picked
         whole = sum(row["usd"] for row in rows)
@@ -695,9 +733,10 @@ class CostsScreen(Screen):
         hidden = self._hidden()
         self.query_one(Input).password = hidden is not None
         prompts = []
-        for name, usd in [("all repos", whole)] + [
-            (_heading(repo, hidden) if hidden else short_repo(repo), usd)
-            for repo, usd in ranking
+        for name, usd in [(f"all {field}s", whole)] + [
+            (short_repo(name) if hidden is None and field == "repo"
+             else _heading(field, name, hidden), usd)
+            for name, usd in ranking
         ]:
             line = Text(no_wrap=True)
             label = Text(name, style=colours.foreground)
@@ -706,18 +745,18 @@ class CostsScreen(Screen):
             line.append(f"{dollars(usd):>10}", style=colours.sev_ok)
             line.append(f"{usd / whole if whole else 0:>5.0%}", style=colours.muted)
             prompts.append(line)
-        self._repos = [None, *(repo for repo, _ in ranking)]
+        self._names = [None, *(name for name, _ in ranking)]
         listing.clear_options()
         listing.add_options(prompts)
         listing.highlighted = (
-            self._repos.index(chosen) if chosen in self._repos else 0
+            self._names.index(chosen) if chosen in self._names else 0
         )
 
     def _chosen(self) -> str | None:
         index = self.query_one(OptionList).highlighted
-        if index is None or index >= len(self._repos):
+        if index is None or index >= len(self._names):
             return None
-        return self._repos[index]
+        return self._names[index]
 
     def on_option_list_option_highlighted(self, _event) -> None:
         self.query_one("#costs-detail").scroll_home(animate=False)
@@ -731,12 +770,12 @@ class CostsScreen(Screen):
         width = tree.size.width or max(20, pane.content_size.width - 1)
         if self._daily:
             text = daily_text(
-                self._rows(), self._chosen(), width, pane.content_size.height or 24,
-                colours, model_hues(feed.rows, theme.dark), hidden=self._hidden(),
+                self._rows(), LISTS[self._list], self._chosen(), width,
+                pane.content_size.height or 24, colours, model_hues(feed.rows, theme.dark), hidden=self._hidden(),
             )
         else:
             text = detail_text(
-                self._rows(), self._chosen(), width, colours,
+                self._rows(), LISTS[self._list], self._chosen(), width, colours,
                 today=self._today, hidden=self._hidden(),
             )
         tree.update(text)

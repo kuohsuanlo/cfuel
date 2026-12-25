@@ -114,11 +114,12 @@ def make_usage_at(
 
 
 def _cost_row(repo, usd, *, model="claude-opus-5-5", session="s", day="2026-12-01",
-              agent=False):
+              agent=False, was=None):
     return {
         "repo": repo, "session": session, "model": model, "version": "2.1.0",
         "agent": agent, "requests": 1, "tokens": 1000, "usd": usd, "day": day,
         "usd_now": usd / 2, "usd_per_mtok": [4.0, 20.0, 0.2],
+        "session_name": was or session,
     }
 
 
@@ -3793,6 +3794,36 @@ class TestCostsScreen:
             await pilot.pause()
             assert "$1,000" in self._tree(app)
 
+    async def test_g_lists_the_sessions_instead(self, tmp_path, fake_fleet_engine):
+        from claude_swap.tui import costs
+
+        app = _fleet_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+        async with app.run_test(size=(140, 45)) as pilot:
+            await self._open(pilot, app)
+            costs.feed.rows = [
+                *self.ROWS, _cost_row("me/big", 50.0, session="alpha", was="alhpa")
+            ]
+            costs.feed.version += 1
+            await pilot.press("down", "g")
+            await pilot.pause()
+            assert self._repos(app) == ["all", "alpha", "s"]
+            assert self._tree(app).startswith("all sessions   $1,050")
+            assert "repos/" in self._tree(app)
+            await pilot.press("down")
+            await pilot.pause()
+            tree = self._tree(app)
+            assert tree.startswith("alpha   $750") and "names/" in tree
+            assert "alhpa" in tree and "├─ repos/" in tree
+            await pilot.press("slash", *"alhpa")  # by a name it no longer has
+            await pilot.pause()
+            assert self._repos(app) == ["all", "alpha"]
+            await pilot.press("escape", "d")
+            await pilot.pause()
+            assert "peak" in self._tree(app)
+            await pilot.press("d", "g")
+            await pilot.pause()
+            assert self._repos(app) == ["all", "big", "small"]
+
     async def test_search_and_sort(self, tmp_path, fake_fleet_engine):
         app = _fleet_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
         async with app.run_test(size=(140, 45)) as pilot:
@@ -3919,7 +3950,9 @@ class TestDailyChart:
         from claude_swap.tui.costs import daily_text, model_hues
 
         hues = model_hues(rows, dark=True)
-        return daily_text(rows, None, width, height, self.PALETTE, hues), hues
+        return daily_text(
+            rows, "repo", None, width, height, self.PALETTE, hues
+        ), hues
 
     def test_a_column_is_as_tall_as_its_day_and_split_by_model(self):
         text, hues = self._draw([
@@ -3959,7 +3992,7 @@ class TestDailyChart:
         ]
         hues = model_hues(rows, dark=True)
         assert len(hues) == 8 and len(set(hues.values())) == 8
-        text = daily_text(rows[4:], None, 70, 30, self.PALETTE, hues)
+        text = daily_text(rows[4:], "repo", None, 70, 30, self.PALETTE, hues)
         assert "■ other" in text.plain
         start = text.plain.index("■ Opus 7")
         assert any(
@@ -4022,7 +4055,7 @@ class TestHideNames:
             assert "session 1" in after
             assert app.without_names("Switched to second@example.com") == "Switched to "
 
-            for key in ("c", "d"):
+            for key in ("c", "d", "g", "d"):
                 await pilot.press(key)
                 await pilot.pause()
                 await pilot.press("down")
@@ -4030,10 +4063,10 @@ class TestHideNames:
                 shown = self._screen(app) + str(
                     app.screen.query_one("#costs-tree").render()
                 )
-                assert "project 1" in shown
+                assert "project 1" in shown or "session 1" in shown
                 for secret in secrets:
                     assert secret not in shown, secret
-            await pilot.press("d", "e", "down")
+            await pilot.press("g", "e", "down")
             await pilot.pause()
             assert "someone/secret-repo" in str(app.screen.query_one("#costs-tree").render())
 

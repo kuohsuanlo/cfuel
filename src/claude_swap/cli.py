@@ -341,7 +341,7 @@ def _costs_command(argv: list[str]) -> None:
     from claude_swap.paths import get_backup_root, get_claude_config_home
     from claude_swap.pricing import model_label
     from claude_swap.tui.costs import (
-        PERIODS, at_todays_price, dollars, in_period, ranked_repos, short_path,
+        LISTS, PERIODS, at_todays_price, dollars, in_period, ranked_by, short_path,
         size_text,
     )
 
@@ -349,10 +349,16 @@ def _costs_command(argv: list[str]) -> None:
         prog=f"{_prog_name()} costs",
         description=(
             "What your work would have cost at API list prices, per git repo "
-            "and model. Not a bill: a subscription is flat."
+            "or session, and model. Not a bill: a subscription is flat."
         ),
     )
-    parser.add_argument("repo", nargs="?", help="Only repos whose name contains this")
+    parser.add_argument(
+        "name", nargs="?", help="Only repos (or sessions) whose name contains this"
+    )
+    parser.add_argument(
+        "--by", choices=LISTS, default="repo",
+        help="What to list: git repos (default) or the sessions the work was done in",
+    )
     parser.add_argument(
         "--period", choices=[name.replace(" ", "-") for name in PERIODS],
         default="all-time",
@@ -366,7 +372,7 @@ def _costs_command(argv: list[str]) -> None:
     )
     parser.add_argument(
         "--sort", choices=["cost", "name", "recent"], default="cost",
-        help="Order of the repos",
+        help="Order of the list",
     )
     parser.add_argument("--json", action="store_true", help="Print the rows as JSON")
     parser.add_argument(
@@ -412,8 +418,9 @@ def _costs_command(argv: list[str]) -> None:
 
     ledger.commit("usage")
     rows = in_period(usage_ledger.load_rows(root), args.period.replace("-", " "))
-    if args.repo:
-        rows = [row for row in rows if args.repo.lower() in row["repo"].lower()]
+    if args.name:
+        found = {name for name, _ in ranked_by(rows, args.by, search=args.name)}
+        rows = [row for row in rows if row[args.by] in found]
     if args.json:
         print(json.dumps(rows, ensure_ascii=False))
         return
@@ -429,7 +436,8 @@ def _costs_command(argv: list[str]) -> None:
     ]
     order = {"cost": "cost", "name": "A-Z", "recent": "last used"}[args.sort]
     for title, ranking, limit in (
-        ("Models", models, 99), ("Repos", ranked_repos(rows, order), 30)
+        ("Models", models, 99),
+        (f"{args.by.capitalize()}s", ranked_by(rows, args.by, order), 30),
     ):
         print(f"\n{title}")
         for label, usd in ranking[:limit]:
@@ -1139,7 +1147,7 @@ Commands:
   %(prog)s add                        add the current account
   %(prog)s add-token [TOKEN|-]        register a setup-token or API key
   %(prog)s relogin <num|email>        log an account back in, without switching to it
-  %(prog)s costs [repo]               spend per git repo and model
+  %(prog)s costs [repo]               spend per git repo or session, and model
   %(prog)s remove <num|email>         remove an account
   %(prog)s disable <num|email>        hold an account out of auto-rotation
   %(prog)s enable <num|email>         return a disabled account to rotation
